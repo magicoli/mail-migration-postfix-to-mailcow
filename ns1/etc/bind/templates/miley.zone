@@ -1,0 +1,66 @@
+$TTL    3600
+@	IN	SOA	ns1.magiiic.com. postmaster.magiiic.com. (
+ 			2025080300
+			10800
+			3600
+			604800
+			86400 )
+
+			IN	NS	ns1.magiiic.com.
+			IN	NS	ns2.magiiic.com.
+
+@			IN	MX	10 mungo.magiiic.com.
+
+@			IN	A	116.203.149.46
+@			IN	AAAA	2a01:4f8:c2c:379e::1
+
+www			IN	CNAME	@
+mail			IN	CNAME	mungo.magiiic.com.
+
+pop			IN	CNAME	mail
+imap			IN	CNAME	mail
+smtp			IN	CNAME	mail
+ftp			IN	CNAME	www
+dev			IN	A	192.168.8.69
+test			IN	CNAME	test.magiiic.media.
+staging			IN	CNAME	www
+preview			IN	CNAME	staging
+
+googleb56c201104060191	IN	CNAME	google.com.
+uvj3nk5jtgtg		IN	CNAME	gv-sm3exgc2puifw7.dv.googlehosted.com.
+@			IN	TXT	"google-site-verification=-DbUpdTWfwRRtsx8UrwHD6IGqFkqvhwXXPQgTd3kngM"
+@			IN	TXT	"v=spf1 a mx ~all"
+@			IN	SPF	"v=spf1 a mx ~all"
+
+autoconfig		IN	CNAME	mail
+autodiscover		IN	CNAME	mail
+
+;$ORIGIN _tcp
+_autoconfig._tcp	SRV	0 0 80 mail
+_autoconfig._tcp	SRV	0 0 443 mail
+_autodiscover._tcp	SRV	0 0 80 mail
+_autodiscover._tcp	SRV	0 0 443 mail
+
+_imap._tcp		SRV     1 1 143 mail
+_imaps._tcp		SRV     0 1 993 mail
+_pop3._tcp		SRV     3 1 110 mail
+_pop3s._tcp		SRV     2 1 995 mail
+_submission._tcp	SRV     0 1 587 mail
+
+_caldav._tcp		SRV	0 5 80 cloud.magiiic.com.
+_caldavs._tcp		SRV	0 5 443 cloud.magiiic.com.
+_caldav._tcp		TXT	path=/remote.php/caldav
+_caldavs._tcp		TXT	path=/remote.php/caldav
+
+_carddav._tcp		SRV	0 5 80 cloud.magiiic.com.
+_carddavs._tcp		SRV	0 5 443 cloud.magiiic.com.
+_carddav._tcp		TXT	path=/remote.php/carddav
+_carddavs._tcp		TXT	path=/remote.php/carddav
+
+_webdav._tcp		SRV	0 5 80 cloud.magiiic.com.
+_webdavs._tcp		SRV	0 5 443 cloud.magiiic.com.
+_webdav._tcp		TXT	path=/remote.php/webdav
+_webdavs._tcp		TXT	path=/remote.php/webdav
+
+; End base-template
+; add $ORIGIN domain. and specific records below

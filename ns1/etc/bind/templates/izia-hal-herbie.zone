@@ -1,0 +1,65 @@
+$TTL    3600
+@	IN	SOA	ns1.magiiic.com. postmaster.magiiic.com. (
+			2020121200
+			10800
+			3600
+			604800
+			86400 )
+
+			IN	NS	ns1.magiiic.com.
+			IN	NS	ns2.magiiic.com.
+
+@			IN	MX	10 herbie.magiiic.com.
+;			IN	MX	10 hal.magiiic.com.
+
+@			IN	A	116.203.114.179
+www			IN	CNAME	@
+mail			IN	CNAME	hal.magiiic.com.
+
+
+pop			IN	CNAME	mail
+ftp			IN	CNAME	www
+preview			IN	CNAME	www
+dev			IN	CNAME	dev.van-helden.net.
+
+_acme-challenge		IN	TXT	nyCvi_1oeJaaUgOAwW_P4IrpzwkBhbG9mC6trwxBuVk
+_acme-challenge		IN	TXT	BXc-j4KKgdqktm0uUli_OOWmJ1eDf_T39Zlwfm2AXuw
+
+googleb56c201104060191	IN	CNAME	google.com.
+@					IN	TXT	"v=spf1 a mx include:spf.antispamcloud.com -all"
+
+@			IN	TXT	"mailconf=https://magiiic.media/mail/config-v1.1.xml"
+
+autoconfig		IN	CNAME	mail.magiiic.media.
+autodiscover		IN	CNAME	mail.magiiic.media.
+
+_acme-challenge		IN	TXT	"c9i7cV6bxv4W8c26qDoFkOIUjRMti6Ek7n8xXy691YA"
+
+$ORIGIN _tcp
+_autoconfig		SRV	0 0 80 mail.magiiic.media.
+_autodiscover		SRV	0 0 80 mail.magiiic.media.
+_imap                   SRV     1 1 143 mail.magiiic.media.
+_imaps                  SRV     0 1 993 mail.magiiic.media.
+_pop3                   SRV     3 1 110 mail.magiiic.media.
+_pop3s                  SRV     2 1 995 mail.magiiic.media.
+_submission             SRV     0 1 587 mail.magiiic.media.
+
+_caldav			SRV	0 5 80 cloud.magiiic.media.
+_caldavs		SRV	0 5 443 cloud.magiiic.media.
+_caldav			TXT	path=/remote.php/caldav
+_caldavs		TXT	path=/remote.php/caldav
+
+_carddav		SRV	0 5 80 cloud.magiiic.media.
+_carddavs		SRV	0 5 443 cloud.magiiic.media.
+_carddav		TXT	path=/remote.php/carddav
+_carddavs		TXT	path=/remote.php/carddav
+
+_webdav			SRV	0 5 80 cloud.magiiic.media.
+_webdavs		SRV	0 5 443 cloud.magiiic.media.
+_webdav			TXT	path=/remote.php/webdav
+_webdavs		TXT	path=/remote.php/webdav
+
+; End base-template
+; add $ORIGIN domain. and specific records below
+
+$ORIGIN @

@@ -1,0 +1,59 @@
+$TTL    3600
+@	IN	SOA	hal.magiiic.media. postmaster.magiiic.media. (
+			2018040200
+			10800
+			3600
+			604800
+			86400 )
+
+			IN	NS	hal.magiiic.media.
+			IN	NS	ns6.gandi.net.
+
+@			IN	MX	10 herbie.magiiic.com.
+@			IN	MX	20 hal.magiiic.com.
+
+; @			IN	A	176.9.57.247
+@			IN	A	5.9.10.132
+www			IN	CNAME	herbie.magiiic.com.
+mail			IN	CNAME	herbie.magiiic.com.
+
+pop			IN	CNAME	mail
+imap			IN	CNAME	mail
+smtp			IN	CNAME	mail
+ftp			IN	CNAME	www
+preview			IN	CNAME	www
+dev			IN	CNAME	dev.van-helden.net.
+test			IN	CNAME	test.magiiic.media.
+
+googleb56c201104060191	IN	CNAME	google.com.
+@			IN	TXT	"v=spf1 a mx include:kimbe.red ~all"
+@			IN	SPF	"v=spf1 a mx include:kimbe.red ~all"
+@			IN	TXT	"mailconf=https://magiiic.media/mail/config-v1.1.xml"
+
+autoconfig		IN	CNAME	mail
+autodiscover		IN	CNAME	mail
+
+;$ORIGIN _tcp
+_autoconfig._tcp		SRV	0 0 80 mail
+_autoconfig._tcp		SRV	0 0 443 mail
+_autodiscover._tcp		SRV	0 0 80 mail
+_autodiscover._tcp		SRV	0 0 443 mail
+_imap._tcp                   SRV     1 1 143 mail
+_imaps._tcp                  SRV     0 1 993 mail
+_pop3._tcp                   SRV     3 1 110 mail
+_pop3s._tcp                  SRV     2 1 995 mail
+_submission._tcp             SRV     0 1 587 mail
+_caldav._tcp			SRV	0 5 80 www
+_caldavs._tcp		SRV	0 5 443 www
+_caldav._tcp			TXT	path=/cloud/remote.php/caldav
+_caldavs._tcp		TXT	path=/cloud/remote.php/caldav
+
+_carddav._tcp		SRV	0 5 80 www
+_carddavs._tcp		SRV	0 5 443 www
+_carddav._tcp		TXT	path=/cloud/remote.php/carddav
+_carddavs._tcp		TXT	path=/cloud/remote.php/carddav
+
+_webdavs._tcp		TXT	path=/cloud/remote.php/webdav
+
+; End base-template
+; add $ORIGIN domain. and specific records below
