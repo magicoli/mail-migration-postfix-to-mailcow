@@ -1,0 +1,261 @@
+#!/bin/bash
+
+# Mail Migration Script: Postfix/Dovecot (mungo/hal) -> Mailcow (jerry)
+# Author: Olivier van Helden <olivier@van-helden.net>
+# Date: 2025-11-13
+
+DEBUG=yes
+PGM=$(basename $0)
+TMP=$(mktemp /tmp/$PGM.XXXXXX)
+CACHE=/tmp/$PGM.cache
+NEW=/tmp/$PGM.new
+trap "rm -rf $TMP $TMP.*" EXIT
+
+. /opt/magic/bin/helpers
+
+USAGE="$PGM [--list-all | <domain>]"
+HELP="
+  Mail migration from Postfix to Mailcow
+
+  --list-all          Scan all servers and produce domain inventory
+  <domain>            Migrate specific domain
+
+  Examples:
+    $PGM --list-all
+    $PGM example.com
+"
+
+# Configuration
+MUNGO="mungo.magiiic.com"
+HAL="hal.magiiic.com"
+IZIA="izia.magiiic.com"
+JERRY="jerry.magiiic.com"
+MAILCOW_DIR="/opt/mailcow-dockerized"
+VMAIL_VOL="/var/lib/docker/volumes/mailcowdockerized_vmail-vol-1/_data"
+
+# Cache directories
+mkdir -p $CACHE.domains $CACHE.servers
+
+log "Starting mail-migration-mailcow"
+
+#==============================================================================
+# HELPER FUNCTIONS
+#==============================================================================
+
+# Resolve hostname to canonical form: hostname -> IP -> reverse DNS
+resolve_canonical() {
+  local input="$1"
+  local cache_file="$CACHE.servers/$input"
+  
+  # Use cache if exists and less than 1 hour old
+  if [ -f "$cache_file" ] && [ $(find "$cache_file" -mmin -60 2>/dev/null | wc -l) -gt 0 ]; then
+    cat "$cache_file"
+    return 0
+  fi
+  
+  # If it's already an IP
+  if [[ "$input" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    local ip="$input"
+  else
+    # Resolve hostname to IP
+    local ip=$(dig +short "$input" A | head -1)
+  fi
+  
+  [ -z "$ip" ] && return 1
+  
+  # Reverse lookup to get canonical hostname
+  local canonical=$(dig +short -x "$ip" | sed 's/\.$//')
+  [ -z "$canonical" ] && canonical="$input"
+  
+  # Return canonical|ip
+  local result="$canonical|$ip"
+  echo "$result" | tee "$cache_file"
+}
+
+# Compare two hostnames (resolves to canonical first)
+same_server() {
+  local canon1=$(resolve_canonical "$1")
+  local canon2=$(resolve_canonical "$2")
+  [ "$canon1" = "$canon2" ]
+}
+
+# Get mailcow API key
+get_mailcow_api_key() {
+  docker exec mailcowdockerized-mysql-mailcow-1 \
+    mysql -u mailcow -p$(grep DBPASS $MAILCOW_DIR/mailcow.conf | cut -d= -f2) mailcow \
+    -sN -e "SELECT api_key FROM api WHERE active=1 LIMIT 1" 2>/dev/null
+}
+
+#==============================================================================
+# PHASE 0: DOMAIN INVENTORY
+#==============================================================================
+
+list_all_domains() {
+  log "=== PHASE 0: Domain Inventory ==="
+  
+  local all_domains="$NEW.all_domains"
+  > "$all_domains"
+  
+  # Task 0.1: Collect from mungo
+  log "Scanning mungo..."
+  ssh "$MUNGO" "ls -1 /etc/postfix/virtual.d/ 2>/dev/null | grep -v '\\.moved$'" >> "$all_domains" 2>/dev/null || log "Warning: Could not access mungo"
+  
+  # Task 0.2: Collect from hal
+  log "Scanning hal..."
+  ssh "$HAL" "ls -1 /etc/postfix/virtual.d/ 2>/dev/null" >> "$all_domains" 2>/dev/null || log "Warning: Could not access hal"
+  
+  # Also try by IP
+  HAL_IP=$(dig +short "$HAL" A | head -1)
+  if [ -n "$HAL_IP" ]; then
+    ssh "root@$HAL_IP" "ls -1 /etc/postfix/virtual.d/ 2>/dev/null" >> "$all_domains" 2>/dev/null || true
+  fi
+  
+  # Task 0.3: Collect from izia DNS
+  log "Scanning izia DNS..."
+  ssh "$IZIA" "cd /etc/bind/zones && ls -1 *.zone 2>/dev/null | sed 's/\\.zone$//' " 2>/dev/null | while read domain; do
+    # Check if MX points to magiiic.com
+    mx=$(ssh "$IZIA" "grep -E '^[[:space:]]*MX' /etc/bind/zones/$domain.zone 2>/dev/null" | grep -i magiiic)
+    [ -n "$mx" ] && echo "$domain"
+  done >> "$all_domains" 2>/dev/null || log "Warning: Could not access izia"
+  
+  # Task 0.4: Deduplicate
+  sort -u "$all_domains" > "$NEW.unique_domains"
+  
+  local total=$(wc -l < "$NEW.unique_domains")
+  log "Found $total unique domains"
+  
+  # Task 0.5 & 0.6: Verify and collect info
+  log "Verifying domain status and collecting info..."
+  
+  printf "%-30s %-6s %-8s %-25s %-10s\n" "DOMAIN" "USERS" "SIZE" "CURRENT_MX" "STATUS" | tee "$NEW.report"
+  printf "%-30s %-6s %-8s %-25s %-10s\n" "$(printf '%.0s-' {1..30})" "------" "--------" "-------------------------" "----------" | tee -a "$NEW.report"
+  
+  while read domain; do
+    [ -z "$domain" ] && continue
+    
+    # Check public DNS
+    mx=$(dig +short @8.8.8.8 "$domain" MX 2>/dev/null | head -1 | awk '{print $2}' | sed 's/\.$//')
+    soa=$(dig +short @8.8.8.8 "$domain" SOA 2>/dev/null | head -1)
+    
+    # Determine status
+    if [ -z "$mx" ] || [ -z "$soa" ]; then
+      status="inactive"
+      users=0
+      size="0"
+    else
+      # Check if MX is on magiiic.com
+      echo "$mx" | grep -qi "magiiic" && status="active" || status="external"
+      
+      # Count users on mungo
+      users=$(ssh "$MUNGO" "grep -c '@$domain\\|[-]$domain' /etc/passwd 2>/dev/null" || echo 0)
+      
+      # Calculate size (approximate)
+      size=$(ssh "$MUNGO" "grep '@$domain\\|[-]$domain' /etc/passwd 2>/dev/null | cut -d: -f6 | xargs du -sh 2>/dev/null | awk '{sum+=\$1} END {print sum}'" || echo "0")
+      [ "$size" = "0" ] && size="0M"
+    fi
+    
+    # Resolve MX to canonical
+    if [ -n "$mx" ]; then
+      mx_canon=$(resolve_canonical "$mx" 2>/dev/null | cut -d'|' -f1)
+      [ -n "$mx_canon" ] && mx="$mx_canon"
+    fi
+    
+    printf "%-30s %-6s %-8s %-25s %-10s\n" "$domain" "$users" "$size" "${mx:-none}" "$status" | tee -a "$NEW.report"
+  done < "$NEW.unique_domains"
+  
+  log ""
+  log "Full report saved to: $NEW.report"
+  log "Active domains: $(grep -c active "$NEW.report")"
+  log "Inactive/External domains: $(grep -c -E "inactive|external" "$NEW.report")"
+  
+  cat "$NEW.report"
+}
+
+#==============================================================================
+# PHASE 1: PRE-MIGRATION
+#==============================================================================
+
+collect_domain_data() {
+  local domain="$1"
+  
+  log "=== PHASE 1: Pre-Migration for $domain ==="
+  
+  # Task 1.1: Validate domain
+  log "Validating domain on mungo..."
+  ssh "$MUNGO" "[ -f /etc/postfix/virtual.d/$domain ]" || fail 1 "Domain $domain not found on mungo"
+  
+  # Check DNS SOA
+  local soa=$(dig +short @8.8.8.8 "$domain" SOA | head -1)
+  echo "$soa" | grep -q "ns1.magiiic.com" || log "Warning: SOA not on ns1.magiiic.com"
+  
+  # Task 1.2: Collect users
+  log "Collecting users..."
+  ssh "$MUNGO" "grep '@$domain\\|[-]$domain' /etc/passwd" > "$CACHE.$domain.passwd" || fail 1 "Could not collect users"
+  local user_count=$(wc -l < "$CACHE.$domain.passwd")
+  log "Found $user_count users"
+  
+  # Task 1.3: Collect passwords
+  log "Collecting passwords..."
+  > "$CACHE.$domain.shadow"
+  while IFS=: read user rest; do
+    ssh "$MUNGO" "grep '^$user:' /etc/shadow | cut -d: -f1,2" >> "$CACHE.$domain.shadow"
+  done < "$CACHE.$domain.passwd"
+  
+  # Task 1.4: Collect virtual/aliases
+  log "Collecting aliases..."
+  ssh "$MUNGO" "grep -v '^#\\|^$' /etc/postfix/virtual.d/$domain" > "$CACHE.$domain.virtual" || fail 1 "Could not collect aliases"
+  
+  # Task 1.5: Collect mail data locations
+  log "Mapping maildirs..."
+  > "$CACHE.$domain.maildirs"
+  while IFS=: read user x uid gid gecos homedir shell; do
+    if [ -n "$homedir" ]; then
+      # Check for Maildir
+      if ssh "$MUNGO" "[ -d '$homedir/Maildir' ]" 2>/dev/null; then
+        echo "$user:$homedir/Maildir" >> "$CACHE.$domain.maildirs"
+      elif ssh "$MUNGO" "[ -d '$homedir' ]" 2>/dev/null; then
+        echo "$user:$homedir" >> "$CACHE.$domain.maildirs"
+      fi
+    fi
+  done < "$CACHE.$domain.passwd"
+  
+  # Task 1.6: Calculate size
+  log "Calculating total size..."
+  local total_bytes=0
+  while IFS=: read user maildir; do
+    local bytes=$(ssh "$MUNGO" "du -sb '$maildir' 2>/dev/null | cut -f1" || echo 0)
+    total_bytes=$((total_bytes + bytes))
+  done < "$CACHE.$domain.maildirs"
+  
+  local total_mb=$((total_bytes / 1024 / 1024))
+  log "Total size: ${total_mb}M"
+  
+  log "Pre-migration data collection complete"
+  log "  Users: $user_count"
+  log "  Aliases: $(wc -l < "$CACHE.$domain.virtual")"
+  log "  Size: ${total_mb}M"
+}
+
+#==============================================================================
+# MAIN
+#==============================================================================
+
+# Parse arguments
+if [ "$1" = "--list-all" ]; then
+  list_all_domains
+  end 0 "Inventory complete"
+elif [ -n "$1" ]; then
+  DOMAIN="$1"
+  log "Migrating domain: $DOMAIN"
+  
+  # Run phases
+  collect_domain_data "$DOMAIN"
+  
+  log "TODO: Implement remaining phases (2-7)"
+  log "Next: Mailcow setup via API"
+  
+  end 0 "Pre-migration complete for $DOMAIN"
+else
+  usage
+  end 1 "Missing argument"
+fi

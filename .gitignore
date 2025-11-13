@@ -1,2 +1,5 @@
 mailcow-dockerized
 references/
+*.backup.*
+*.backup
+tmp/
