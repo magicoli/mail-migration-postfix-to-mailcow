@@ -82,6 +82,7 @@
 
 **Input:** domain name
 
+
 **Does:**
 1. Validate domain on mungo
 2. Collect users, mail, aliases
@@ -121,7 +122,7 @@
 
 Validation
 - proper transfer of current mailboxes
-- seamless transition on user-level (no noticeable changes from the user point of view)
+- seamless transition on user-level (no noticeable changes from the user point of view, password kept...)
 - proper relay on old server, proper reception on new server0
 - proper handling of the mail received in the transition phase (mungo must properly relay them, even if DNS update is not fully propagated)
 
@@ -171,17 +172,11 @@ Validation
 
 ---
 
-## Phase 7: Decommission Mungo
+## Phase 7: Reinstall Mungo with mailcow
 
 **After:** Phase 6 + 2-4 weeks stable
 
-**Steps:**
-1. Week -1: Final verification
-2. Day 1: Remove from DNS
-3. Days 1-7: Monitor
-4. Week 2: Archive data
-5. Week 3: Shutdown
-6. Week 4: Cleanup
+Mungo is now the official relay and should not serve any domain or user as main. The transition has been done during the previous phases. Just give a few time to make sure both main and relay servers function as expected, then reinstall from scratch as a new mailcow relay, keeping only the list of relayed domains.
 
 ---
 
