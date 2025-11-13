@@ -23,6 +23,7 @@ izia.magiiic.com (aka ns1.magiiic.com):
 
 all servers:
 - `/opt/magic/bin`: collection of common scripts and tools
+- `/opt/magic/bin/helpers`: source bash script with common usage functions
 - `/opt/magic/etc`: configs shared accross servers
 
 **Servers**
