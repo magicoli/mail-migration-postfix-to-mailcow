@@ -3,3 +3,4 @@ references/
 *.backup.*
 *.backup
 tmp/
+backups/
