@@ -1,4 +1,4 @@
-# Migration Mungo → Mailcow (Jerry)
+# Mailcow Server installation, setup and migration from standard postfix/dovecot
 
 **Servers:** mungo.magiiic.com → jerry.magiiic.com | **DNS:** izia (ns1.magiiic.com)  
 **Scope:** ~50 domains, ~40 mailboxes, ~300 aliases  
