@@ -1,199 +1,121 @@
-# IMAP Flag Translation: Apple Mail ($MailFlagBit*) → Thunderbird keywords
+Titre : Traduction des flags Apple Mail ($MailFlagBit*) → tags Thunderbird
+Date  : 2025-11-17
+Auteur: Expert (mémo technique)
 
-Date: 2025-11-17  
-Author: migration engineer
+Résumé rapide
+- Objectif : garantir que les couleurs/drapeaux multi‑bits utilisés par Apple Mail (p.ex. `$MailFlagBit0/$MailFlagBit1/$MailFlagBit2`) soient traduits en keywords IMAP lisibles par Thunderbird (p.ex. `tb/blue`) pour que tous les utilisateurs voient un marquage partagé côté serveur.
+- Contraintes : Apple Mail stocke les couleurs en bits propriétaires ; Thunderbird utilise des keywords IMAP. Une correspondance côté serveur peut être réalisée, mais Mail.app n'affichera pas forcément les mots‑clé arbitraires comme ses couleurs natives.
 
-## Context & user preferences
-- Source conversation: this memo was created from a support/engineering discussion to capture the agreed approach for mapping Apple Mail colored flags to Thunderbird-visible IMAP keywords.
-- User preferences to preserve:
-  - Documentation must be in English and shareable.
-  - Do not change user workflows: mapping should be transparent and non-disruptive.
-  - Keep solutions minimal and reversible; prefer non-destructive checks and a test-first rollout.
+Contexte technique
+- Apple Mail : emploie 3 bits de drapeau (souvent exposés comme keywords `$MailFlagBit0`, `$MailFlagBit1`, `$MailFlagBit2`) pour créer 7 couleurs possibles. Sur un client non‑Apple, ces flags apparaîtront comme un simple `\Flagged`.
+- Thunderbird : supporte les tags via IMAP keywords (p.ex. `\$Label1` ou `tb/blue`) et les affiche comme étiquettes/étoiles. Thunderbird écrit et lit ces keywords sur le serveur si celui‑ci les accepte.
+- Dovecot / Mailcow : côté serveur, les flags/keywords sont stockés et peuvent être manipulés via Sieve (pigeonhole) à la livraison ou via outils d'administration (`doveadm`) en post‑traitement.
 
-## Goal (one line)
-Provide a server-side mapping so Apple Mail's proprietary color flags (exposed as `$MailFlagBit0..2`) are translated into IMAP keywords that Thunderbird understands (for example `tb/blue`), enabling a shared, server-side visible tag system across different clients.
+Stratégies possibles
+1) Sieve (runtime à la livraison) — idéal si les extensions nécessaires existent
+   - Vérifier la présence des extensions Sieve (p.ex. `imap4flags`, `imapflags`, `variables`) dans Pigeonhole.
+   - Avantage : action immédiate à la livraison, pas de latence, pas de cron.
+   - Limite : dépend des tests/accès aux keywords propriétaires `$MailFlagBit*` depuis Sieve.
 
-## Assumptions
-- Mailcow (Dovecot + Pigeonhole) is the mail server in use.
-- Clients use IMAP (not POP).
-- Apple Mail stores colored flags using 3 proprietary bits often visible as keywords like `$MailFlagBit0`, `$MailFlagBit1`, `$MailFlagBit2`.
-- Thunderbird uses IMAP keywords (tags) and will display keywords written to the server.
-- Minimal disruption: users keep using Apple Mail and Thunderbird standard features as today; mapping simply mirrors flags between representations.
+2) Script périodique (cron) utilisant `doveadm` — robuste et contrôlable
+   - Lister les messages contenant les keywords Apple, traduire et ajouter keywords Thunderbird via `doveadm keyword add`.
+   - Avantage : fonctionne même si Sieve ne peut pas tester directement certains keywords, et peut traiter l'historique.
+   - Limite : latence selon fréquence du cron.
 
-## High-level strategies
-1. Sieve (Pigeonhole) rule at delivery time
-   - Best when pigeonhole supports testing on message keywords/flags and supports `imap4flags` or equivalent.
-   - Pros: immediate at delivery, no cron required, low latency for new messages.
-   - Cons: depends on Sieve extensions and may not detect flag changes made after delivery.
+3) Mix : Sieve pour nouveau trafic + script pour rattrapage d'historique
 
-2. Server-side post-processing script using `doveadm` (cron or systemd timer)
-   - Scans mailboxes for Apple flag keywords and adds corresponding Thunderbird keywords.
-   - Pros: flexible, can handle history and flag changes after delivery.
-   - Cons: introduces latency (schedule-dependent), needs a system account and controlled permissions.
-
-3. Hybrid
-   - Use Sieve for delivery-time mapping and a periodic `doveadm` job to catch missed or retroactive changes and to handle removals and reverse mapping.
-
-## Recommended mapping example
-Choose and document a clear convention. Example:
+Proposition de mapping (exemple)
 - `$MailFlagBit0` → `tb/blue`
 - `$MailFlagBit1` → `tb/green`
 - `$MailFlagBit2` → `tb/red`
+- Combinaisons de bits → keywords multiples ou keyword composite selon préférence (ex : `tb/blue+green` ou `tb/color/3`)
 
-For combinations:
-- Add multiple keywords (e.g. `tb/blue` plus `tb/green`) — preferred for simplicity and visibility.
-- Or use a composite keyword (e.g. `tb/color/3`) if you need compact state.
+Pseudo‑procédure Sieve (concept — adapter selon extensions)
+- Étapes :
+  1. require les extensions nécessaires (`imap4flags` ou équivalent).
+  2. tester la présence des keywords `$MailFlagBit0..2`.
+  3. ajouter les keywords `tb/*` correspondants.
+  4. livrer le message.
 
-## Important UX note
-- Thunderbird will show `tb/*` keywords as tags.
-- Apple Mail will not automatically show `tb/*` keywords as its colored flags. To reflect tags back into Apple Mail colors you must translate `tb/*` back to the `$MailFlagBit*` keywords on the server (reverse mapping).
-- To maintain two‑way parity, implement both directions (Apple → TB and TB → Apple). If only one direction is needed, pick Apple → TB first (simpler and usually sufficient).
+Pseudo‑exemple (illustratif — vérifier syntaxe/availability)
+- Détecter et ajouter keyword correspondant :
+  - si `$MailFlagBit0` présent → addflag `tb/blue`
+  - si `$MailFlagBit1` présent → addflag `tb/green`
+  - si `$MailFlagBit2` présent → addflag `tb/red`
 
----
+Pseudo‑procédure doveadm (script cron conceptuel)
+- Étapes :
+  1. Rechercher sur boîtes des messages contenant les keywords Apple :
+     - `doveadm search -u user mailbox INBOX KEYWORD "$MailFlagBit0"`
+  2. Pour chaque message trouvé, exécuter :
+     - `doveadm keyword add -u user tb/blue mailbox INBOX UID <uid>`
+  3. Répéter pour chaque bit / mapping.
+- Notes : les commandes exactes et options dépendent de la version de Dovecot / doveadm installée.
 
-## Verification checklist (before production)
-- [ ] Confirm that `$MailFlagBit*` keywords exist on messages after changing colors in Apple Mail (use `doveadm fetch` / `doveadm search`).
-- [ ] Check which Sieve extensions are available in your Mailcow deployment (`imap4flags`, `imapflags`, `variables`, etc.).
-- [ ] Pick mapping convention and document it in the team README (use `tb/<color>` naming).
-- [ ] Implement and test on a single mailbox before broad roll-out.
-- [ ] Ensure idempotence and rollback: scripts/rules must not duplicate keywords and should remove `tb/*` when Apple flags are removed.
-- [ ] Add logging and a dry-run mode for the first executions.
+Points de vérification avant déploiement
+1. Vérifier quels keywords sont réellement stockés et visibles côté Dovecot :
+   - Tester en marquant un message via Mail.app et lire les keywords via `doveadm fetch` / `doveadm search`.
+2. Vérifier les extensions Sieve disponibles dans la stack Mailcow (pigeonhole) :
+   - Si `imap4flags` ou `imapflags` est disponible, Sieve est la solution la plus propre.
+3. Définir convention de keywords (nommage) et documenter (ex. `tb/<color>`).
+4. Prévoir rollback / idempotence (ne pas dupliquer keywords, prévoir suppression si l'utilisateur retire le flag).
+5. Tester d'abord sur un compte de test avant de déployer en production.
 
----
+Limitations UX
+- Thunderbird verra les keywords et pourra les afficher comme tags.
+- Mail.app ne convertira pas automatiquement les keywords `tb/*` en couleurs Apple. Si un utilisateur change la couleur dans Mail.app, il modifie les `$MailFlagBit*` — il faut alors que notre mécanisme inverse (Sieve ou script) traduise ces bits en keywords Thunderbird pour propager le changement.
+- Synchronisation bidirectionnelle : prévoir traduction dans les deux sens si nécessaire (Apple → TB et TB → Apple). TB → Apple est plus complexe car Mail.app ne lit pas forcément les keywords arbitraires pour les mapper sur ses couleurs ; il faudrait ajouter `$MailFlagBit*` côté serveur si on veut que Mail.app affiche la couleur définie depuis Thunderbird.
 
-## Example: Sieve pseudo-rule (delivery-time)
-Note: Sieve capabilities vary. This is conceptual and must be adapted to the live Pigeonhole/Sieve implementation and available extensions.
+Actions recommandées (concrètes)
+1. Je vérifie (ou tu exécutes) : pour un compte test, marquer une adresse dans Mail.app et lister les keywords via `doveadm fetch` / `doveadm search` pour confirmer la présence de `$MailFlagBit*`.
+2. Si visible, créer un Sieve minimal de test qui mappe ces bits vers `tb/*` et le déployer pour ce compte.
+3. Sinon (bits non testables), écrire un petit script `doveadm` (cron) qui :
+   - recherche les messages avec les keywords Apple visibles,
+   - ajoute les keywords Thunderbird correspondants,
+   - conserve un log pour vérification.
+4. Tester la suppression/retrait du flag pour s'assurer que la traduction inverse fonctionne (supprimer keyword TB si Apple retire la couleur).
+5. Documenter la convention de mots‑clé pour l'équipe.
 
-```mail-migration-postfix-to-mailcow/imap-flag-translation.md#L251-320
-# PSEUDO-SIEVE (illustrative only)
-# require the extensions your installation provides
-require ["fileinto", "imap4flags", "variables"];
+Exemple d'items de checklist avant activation
+- [ ] Choix du mapping (couleurs → keywords)
+- [ ] Validation visibilité `$MailFlagBit*` via `doveadm`
+- [ ] Choix de la méthode (Sieve vs cron)
+- [ ] Script / règle Sieve prête et testée sur un compte pilote
+- [ ] Plan de rollback et monitoring (logs)
 
-# If Sieve can test for keywords/flags, check for Apple flag keywords
-if anyof (hasflag "$MailFlagBit0") {
-  # add a server-side IMAP keyword that Thunderbird will read
-  addflag "tb/blue";
-}
-if anyof (hasflag "$MailFlagBit1") {
-  addflag "tb/green";
-}
-if anyof (hasflag "$MailFlagBit2") {
-  addflag "tb/red";
-}
+Si tu veux, je peux : 
+- te fournir le script `doveadm` complet prêt à adapter (nécessite la sortie `doveadm` de test pour affiner la commande),
+- ou rédiger le Sieve exact si tu confirmes que `imap4flags`/`imapflags` est actif.
 
-# Ensure normal delivery continues
-keep;
-```
-
-How to proceed with Sieve:
-- Replace `hasflag` / `addflag` with the exact function names your Pigeonhole supports (these differ between installations).
-- Test delivery to a single test mailbox and then read keywords on the server.
-
----
-
-## Example: `doveadm` post-processing script (cronable)
-This script is conceptual — adapt users, paths, and options for your environment. It demonstrates searching for messages with an Apple flag keyword and adding a Thunderbird keyword.
-
-```mail-migration-postfix-to-mailcow/imap-flag-translation.md#L321-420
-#!/bin/sh
-# PSEUDO-SCRIPT: apple-flag-to-tb-keyword.sh
-# Requires doveadm available and permission to run searches for target mailboxes.
-# Run as a system account with appropriate permissions (or via sudo for doveadm).
-
-MAILUSER="bob@example.com"           # example user (loop across users in production)
-MAILBOX="INBOX"
-
-# map Apple keywords to TB keywords
-map_apple_to_tb() {
-  apple_keyword="$1"    # e.g. $MailFlagBit0
-  tb_keyword="$2"       # e.g. tb/blue
-
-  # find messages (UIDs) with apple keyword in a mailbox
-  uids=$(doveadm search -u "$MAILUSER" mailbox "$MAILBOX" KEYWORD "$apple_keyword")
-  # doveadm search output is one UID per line; loop and add keyword
-  for uid in $uids; do
-    # Add TB keyword if not already present (doveadm keyword add is idempotent)
-    doveadm keyword add -u "$MAILUSER" "$tb_keyword" mailbox "$MAILBOX" UID "$uid"
-  done
-}
-
-# Example calls (repeat for the three Apple bits)
-map_apple_to_tb '$MailFlagBit0' 'tb/blue'
-map_apple_to_tb '$MailFlagBit1' 'tb/green'
-map_apple_to_tb '$MailFlagBit2' 'tb/red'
-
-# Optional: handle removal by searching messages that no longer have the Apple bit
-# and removing the tb/* keyword accordingly (not shown).
-```
-
-Deployment notes:
-- Run periodically (every minute for near real-time, or every 5m/15m to reduce load).
-- Log actions and failures.
-- Test on dev before production. Ensure Dovecot version supports `keyword add` and the `KEYWORD` search predicate.
+Fin du mémo.
 
 ---
 
-## Bidirectional sync (Apple ↔ Thunderbird)
-- Apple → Thunderbird:
-  - Map `$MailFlagBit*` → `tb/*` via Sieve or `doveadm` script (as above).
-- Thunderbird → Apple:
-  - Thunderbird tags (`tb/*`) are IMAP keywords. Apple Mail does not map arbitrary keywords to color flags automatically.
-  - To reflect Thunderbird changes into Apple Mail colors, implement a reverse translation:
-    - Periodic script: find messages that have `tb/blue` and ensure `$MailFlagBit0` exists (use `doveadm keyword add` with Apple keyword names).
-    - Handle removals: remove `$MailFlagBit0` when `tb/blue` is removed.
-  - Reverse mapping is required only if you want color changes made in Thunderbird to show as Apple Mail colors.
+Appendix (English): Default label/tag sets and mappings
 
-Caveat: Apple Mail’s color flags are a proprietary 3-bit scheme. Writing those bits back to the server works when the server accepts the `$MailFlagBit*` keywords; test carefully.
+SOGo default mail labels (IMAP keyword → display name, color)
+- $label1 → (“Important”, “#FF0000”)
+- $label2 → (“Work”, “#FF9900”)
+- $label3 → (“Personal”, “#009900”)
+- $label4 → (“To Do”, “#3333FF”)
+- $label5 → (“Later”, “#993399”)
+- $forwarded → (“Forwarded”, “#B01FE3”)
+- $mdnsent → (“Return Receipt Sent”, “#006600”)
 
----
+Thunderbird default tags (IMAP keyword → display name, typical color)
+- $Label1 → “Important” (red)
+- $Label2 → “Work” (orange)
+- $Label3 → “Personal” (green)
+- $Label4 → “To Do” (blue)
+- $Label5 → “Later” (purple)
+Notes:
+- Thunderbird’s “Star” corresponds to the standard IMAP flag \Flagged (not a tag/keyword).
+- Thunderbird displays IMAP keywords as Tags when matching tag names are defined in Settings → Tags.
 
-## Testing steps (practical)
-1. Pick a test mailbox; do not use production mailboxes.
-2. On macOS with Apple Mail:
-   - Apply a colored flag to a test message.
-3. On the server/admin shell, run:
-   - `doveadm fetch -u user flags mailbox INBOX all` or
-   - `doveadm search -u user mailbox INBOX KEYWORD "$MailFlagBit0"`  
-   to confirm presence of Apple keyword(s).
-4. Run the Sieve rule (if delivery-time) or run the `doveadm` script manually and check:
-   - `doveadm search -u user mailbox INBOX KEYWORD "tb/blue"`
-5. Open Thunderbird connected to the same account and confirm the tag appears.
-6. Test removals and reverse mapping flows if desired.
+Apple Mail colored flags (displayed color → IMAP representation)
+- Display colors: Red, Orange, Yellow, Green, Blue, Purple, Grey.
+- IMAP representation: Apple stores colors using proprietary IMAP keywords as bit combinations (e.g., $MailFlagBit0, $MailFlagBit1, $MailFlagBit2). The exact bit-to-color mapping is Apple-internal and may change; non‑Apple clients typically only see a generic \Flagged without color unless a server-side mapping translates these bits into IMAP keywords.
 
----
-
-## Limitations & risks
-- Not all Sieve/Pigeonhole deployments expose `$MailFlagBit*` to Sieve tests — pre-check required.
-- Bulk keyword operations can affect performance; measure load first.
-- Incorrect mapping may cause stale keywords; scripts must be idempotent and include logging and retention policies.
-- Apple Mail UX: mapping TB keywords to Apple colors is not automatic; reverse mapping is needed for full parity.
-- Security: running `doveadm` requires appropriate permissions; avoid unsafe execution contexts.
-
----
-
-## Action plan (recommended minimal rollout)
-1. Verify visibility of `$MailFlagBit*` with `doveadm` on a test mailbox.
-2. If visible from Sieve, implement a delivery-time Sieve rule and test.
-3. If not visible or history must be processed, implement the `doveadm` script and run it on the test mailbox.
-4. Add a periodic reconciliation job and optionally implement reverse mapping for TB → Apple.
-5. Document the keyword convention (e.g. `tb/<color>`) and add a short note to onboarding docs.
-
----
-
-## Conversation notes to pick up later (metadata for the next engineer)
-- The user confirmed they will not act now; they want the memo complete and shareable in English so anyone can pick up later.
-- Key expectation: do not change user workflows; the mapping must be transparent.
-- If asked later to implement, required inputs:
-  - Sample output from `doveadm search -u <user> mailbox INBOX KEYWORD "$MailFlagBit0"` (to confirm keyword names).
-  - Dovecot version and `doveadm` feature set.
-  - Active Pigeonhole/Sieve extensions list (to decide Sieve vs doveadm).
-- If implementing, prefer:
-  - Test-first on a single mailbox.
-  - Sieve mapping if possible; otherwise doveadm script + reconciliation.
-  - Add logging, dry-run, and safe rollback steps.
-
----
-
-To prepare the ready-to-run `doveadm` script or the final Sieve rule later, provide:
-- a short sample of `doveadm search` output for a test mailbox after setting an Apple Mail color flag, and
-- the server's Dovecot / Pigeonhole/Sieve extension list (or permission to check them).
+Cross‑client mapping notes
+- Server-side plan: map Apple’s $MailFlagBit* → shared IMAP keywords (e.g., tb/blue, tb/green, …) so SOGo and Thunderbird can display consistent tags; optionally implement reverse mapping if Thunderbird/SOGo tags should appear as Apple colored flags.
+- SOGo stores tags as IMAP keywords and will surface them to other IMAP clients; define a small common vocabulary and reuse it across clients.
