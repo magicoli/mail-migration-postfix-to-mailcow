@@ -79,6 +79,30 @@ same_server() {
   [ "$canon1" = "$canon2" ]
 }
 
+# Format size in bytes to human-readable format with adaptive units
+# Returns: - (no accounts), 123K, 456M, 78G
+format_size() {
+  local bytes="$1"
+  local users="$2"
+
+  # If no users, return dash
+  [ "$users" = "0" ] && echo "-" && return
+
+  # If 0 bytes, return 0K
+  [ -z "$bytes" ] || [ "$bytes" = "0" ] && echo "0K" && return
+
+  # Calculate appropriate unit
+  if [ $bytes -lt 1024 ]; then
+    echo "${bytes}B"
+  elif [ $bytes -lt 1048576 ]; then  # < 1M
+    echo "$((bytes / 1024))K"
+  elif [ $bytes -lt 1073741824 ]; then  # < 1G
+    echo "$((bytes / 1024 / 1024))M"
+  else
+    echo "$((bytes / 1024 / 1024 / 1024))G"
+  fi
+}
+
 # Get mailcow API key
 get_mailcow_api_key() {
   docker exec mailcowdockerized-mysql-mailcow-1 \
@@ -98,11 +122,11 @@ list_all_domains() {
 
   # Task 0.1: Collect from mungo
   log "Scanning mungo..."
-  ssh "$OLDMX" "ls -1 /etc/postfix/virtual.d/ 2>/dev/null | grep -v '\\.moved$'" >> "$all_domains" 2>/dev/null || log "Warning: Could not access mungo"
+  ssh "root@$OLDMX" "ls -1 /etc/postfix/virtual.d/ 2>/dev/null | grep -v '\\.moved$'" >> "$all_domains" 2>/dev/null || log "Warning: Could not access mungo"
 
   # Task 0.2: Collect from hal
   log "Scanning hal..."
-  ssh "$OLDMX_RELAY" "ls -1 /etc/postfix/virtual.d/ 2>/dev/null" >> "$all_domains" 2>/dev/null || log "Warning: Could not access hal"
+  ssh "root@$OLDMX_RELAY" "ls -1 /etc/postfix/virtual.d/ 2>/dev/null" >> "$all_domains" 2>/dev/null || log "Warning: Could not access hal"
 
   # Also try by IP
   HAL_IP=$(dig +short "$OLDMX_RELAY" A | head -1)
@@ -133,27 +157,31 @@ list_all_domains() {
   while IFS= read -r domain; do
     [ -z "$domain" ] && continue
 
-    # Check public DNS
-    mx=$(dig +short @8.8.8.8 "$domain" MX 2>/dev/null | head -1 | awk '{print $2}' | sed 's/\.$//')
+    # Check public DNS - sort MX by priority and take the lowest (primary)
+    mx=$(dig +short @8.8.8.8 "$domain" MX 2>/dev/null | sort -n | head -1 | awk '{print $2}' | sed 's/\.$//')
     soa=$(dig +short @8.8.8.8 "$domain" SOA 2>/dev/null | head -1)
 
     # Determine status
     if [ -z "$mx" ] || [ -z "$soa" ]; then
       status="inactive"
       users=0
-      size="0"
+      size_bytes="0"
     else
       # Check if MX is on magiiic.com
       echo "$mx" | grep -qi "magiiic" && status="active" || status="external"
 
-      # Count users on mungo (redirect stdin to prevent ssh from consuming the loop input)
-      users=$(ssh "$OLDMX" "grep -c '@$domain\\|[-]$domain' /etc/passwd 2>/dev/null" </dev/null || echo 0)
+      # Count users on mungo (use head -1 to avoid SSH multiplexing duplicates)
+      users=$(ssh "root@$OLDMX" "grep -c '@$domain\\|[-]$domain' /etc/passwd 2>/dev/null" </dev/null 2>/dev/null | head -1)
+      [ -z "$users" ] && users=0
 
-      # Calculate size (approximate, redirect stdin)
-      size_bytes=$(ssh "$OLDMX" "grep '@$domain\\|[-]$domain' /etc/passwd 2>/dev/null | cut -d: -f6 | xargs du -sb 2>/dev/null | awk '{sum+=\$1} END {print sum}'" </dev/null || echo "0")
-      [ -z "$size_bytes" ] || [ "$size_bytes" = "0" ] && size_bytes="0"
-      size="$((size_bytes / 1024 / 1024))M"
+      # Calculate size - look for domain email directory directly in /home/*/domains/
+      # This is more accurate than counting user homedirs
+      size_bytes=$(ssh "root@$OLDMX" "find /home -type d -path '*/domains/$domain/email' -exec du -sb {} \; 2>/dev/null | cut -f1" </dev/null 2>/dev/null | head -1)
+      [ -z "$size_bytes" ] && size_bytes="0"
     fi
+
+    # Format size with adaptive units
+    size=$(format_size "$size_bytes" "$users")
 
     # Resolve MX to canonical
     if [ -n "$mx" ]; then
@@ -183,7 +211,7 @@ collect_domain_data() {
 
   # Task 1.1: Validate domain
   log "Validating domain on mungo..."
-  ssh "$OLDMX" "[ -f /etc/postfix/virtual.d/$domain ]" || fail 1 "Domain $domain not found on mungo"
+  ssh "root@$OLDMX" "[ -f /etc/postfix/virtual.d/$domain ]" || fail 1 "Domain $domain not found on mungo"
 
   # Check DNS SOA
   local soa=$(dig +short @8.8.8.8 "$domain" SOA | head -1)
@@ -191,7 +219,7 @@ collect_domain_data() {
 
   # Task 1.2: Collect users
   log "Collecting users..."
-  ssh "$OLDMX" "grep '@$domain\\|[-]$domain' /etc/passwd" > "$CACHE.$domain.passwd" || fail 1 "Could not collect users"
+  ssh "root@$OLDMX" "grep '@$domain\\|[-]$domain' /etc/passwd" > "$CACHE.$domain.passwd" || fail 1 "Could not collect users"
   local user_count=$(wc -l < "$CACHE.$domain.passwd")
   log "Found $user_count users"
 
@@ -199,12 +227,12 @@ collect_domain_data() {
   log "Collecting passwords..."
   > "$CACHE.$domain.shadow"
   while IFS=: read user rest; do
-    ssh "$OLDMX" "grep '^$user:' /etc/shadow | cut -d: -f1,2" >> "$CACHE.$domain.shadow"
+    ssh "root@$OLDMX" "grep '^$user:' /etc/shadow | cut -d: -f1,2" >> "$CACHE.$domain.shadow"
   done < "$CACHE.$domain.passwd"
 
   # Task 1.4: Collect virtual/aliases
   log "Collecting aliases..."
-  ssh "$OLDMX" "grep -v '^#\\|^$' /etc/postfix/virtual.d/$domain" > "$CACHE.$domain.virtual" || fail 1 "Could not collect aliases"
+  ssh "root@$OLDMX" "grep -v '^#\\|^$' /etc/postfix/virtual.d/$domain" > "$CACHE.$domain.virtual" || fail 1 "Could not collect aliases"
 
   # Task 1.5: Collect mail data locations
   log "Mapping maildirs..."
@@ -212,9 +240,9 @@ collect_domain_data() {
   while IFS=: read user x uid gid gecos homedir shell; do
     if [ -n "$homedir" ]; then
       # Check for Maildir
-      if ssh "$OLDMX" "[ -d '$homedir/Maildir' ]" 2>/dev/null; then
+      if ssh "root@$OLDMX" "[ -d '$homedir/Maildir' ]" 2>/dev/null; then
         echo "$user:$homedir/Maildir" >> "$CACHE.$domain.maildirs"
-      elif ssh "$OLDMX" "[ -d '$homedir' ]" 2>/dev/null; then
+      elif ssh "root@$OLDMX" "[ -d '$homedir' ]" 2>/dev/null; then
         echo "$user:$homedir" >> "$CACHE.$domain.maildirs"
       fi
     fi
@@ -224,7 +252,7 @@ collect_domain_data() {
   log "Calculating total size..."
   local total_bytes=0
   while IFS=: read user maildir; do
-    local bytes=$(ssh "$OLDMX" "du -sb '$maildir' 2>/dev/null | cut -f1" || echo 0)
+    local bytes=$(ssh "root@$OLDMX" "du -sb '$maildir' 2>/dev/null | cut -f1" || echo 0)
     total_bytes=$((total_bytes + bytes))
   done < "$CACHE.$domain.maildirs"
 
