@@ -383,12 +383,12 @@ migrate_mail_data() {
     # Task 3.1: Create target directory
     run_cmd mkdir -p "$target_dir"
 
-    # Task 3.2: Rsync mail data (pull from mungo to jerry)
-    # Run rsync FROM jerry TO pull data FROM mungo
+    # Task 3.2: Initial rsync (may take time with large mailboxes)
+    log "  First rsync (initial sync)..."
     if [ "$DRY_RUN" = "yes" ]; then
-      echo "[DRY-RUN] rsync -avz --delete root@$OLDMX:$maildir/ $target_dir/"
+      echo "[DRY-RUN] rsync -Wavz --delete root@$OLDMX:$maildir/ $target_dir/"
     else
-      rsync -avz --delete "root@$OLDMX:$maildir/" "$target_dir/"
+      rsync -Wavz --delete "root@$OLDMX:$maildir/" "$target_dir/"
     fi
 
     # Task 3.3: Fix permissions (mailcow uses vmail user: 5000:5000)
@@ -397,7 +397,36 @@ migrate_mail_data() {
 
   done < "$CACHE.$domain.maildirs"
 
-  log "Mail data migration complete"
+  log "Initial mail data migration complete"
+}
+
+#==============================================================================
+# PHASE 3B: FINAL SYNC (after relay mode)
+#==============================================================================
+
+final_sync_mail_data() {
+  local domain="$1"
+
+  log "=== PHASE 3B: Final Mail Sync for $domain ==="
+  log "Syncing mail received during migration window..."
+
+  while IFS=: read user maildir; do
+    local username=$(echo "$user" | cut -d@ -f1 | sed 's/-.*$//')
+    local target_dir="$VMAIL_VOL/$domain/$username"
+
+    log "  Final sync for $user..."
+    if [ "$DRY_RUN" = "yes" ]; then
+      echo "[DRY-RUN] rsync -Wavz --delete root@$OLDMX:$maildir/ $target_dir/"
+    else
+      rsync -Wavz --delete "root@$OLDMX:$maildir/" "$target_dir/"
+    fi
+
+    # Fix permissions again
+    run_cmd chown -R 5000:5000 "$target_dir"
+
+  done < "$CACHE.$domain.maildirs"
+
+  log "Final mail sync complete"
 }
 
 #==============================================================================
@@ -419,12 +448,12 @@ configure_relay_mode() {
     ssh "root@$OLDMX" "mv /etc/postfix/virtual.d/$domain /etc/postfix/migrated/"
   fi
 
-  # Task 4.2: Add domain to relay list
+  # Task 4.2: Add domain to relay list (if not already present)
   log "Adding domain to relay list..."
   if [ "$DRY_RUN" = "yes" ]; then
-    echo "[DRY-RUN] ssh root@$OLDMX echo '$domain' >> /etc/postfix/relay"
+    echo "[DRY-RUN] ssh root@$OLDMX grep -q '^$domain\$' /etc/postfix/relay || echo '$domain' >> /etc/postfix/relay"
   else
-    ssh "root@$OLDMX" "echo '$domain' >> /etc/postfix/relay"
+    ssh "root@$OLDMX" "grep -q '^$domain\$' /etc/postfix/relay 2>/dev/null || echo '$domain' >> /etc/postfix/relay"
   fi
 
   # Task 4.3: Reload postfix
@@ -627,6 +656,7 @@ elif [ "$1" = "--dry-run" ]; then
   setup_mailcow_domain "$DOMAIN"
   migrate_mail_data "$DOMAIN"
   configure_relay_mode "$DOMAIN"
+  final_sync_mail_data "$DOMAIN"
   update_dns "$DOMAIN"
   verify_migration "$DOMAIN"
 
@@ -649,6 +679,7 @@ elif [ -n "$1" ]; then
   setup_mailcow_domain "$DOMAIN"
   migrate_mail_data "$DOMAIN"
   configure_relay_mode "$DOMAIN"
+  final_sync_mail_data "$DOMAIN"
   update_dns "$DOMAIN"
   verify_migration "$DOMAIN"
 
