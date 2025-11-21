@@ -11,7 +11,7 @@ DEBUG=yes
 DRY_RUN=no
 PGM=$(basename $0)
 TMP=$(mktemp /tmp/$PGM.XXXXXX)
-CACHE=/tmp/$PGM.cache
+CACHE=$TMP.cache # We don't cache result between calls, always fresh results
 
 . /opt/magic/bin/helpers
 trap "rm -rf $TMP $TMP.*" EXIT
@@ -186,6 +186,68 @@ error_log() {
 }
 
 #==============================================================================
+# HELPER: Count domain statistics
+#==============================================================================
+
+# Count users, aliases, and catchall for a domain
+# Usage: count_domain_stats <domain>
+# Returns: REGULAR_COUNT SMTP_ONLY_COUNT ALIAS_COUNT CATCHALL
+count_domain_stats() {
+  local domain="$1"
+
+  # Count mailboxes: regular (with local target in virtual) + SMTP-only (no local target)
+  local stats=$(ssh root@$OLDMX "
+    regular=0
+    smtp_only=0
+
+    # Get all passwd users for domain with valid password
+    passwd_users=\$(grep '@$domain:' /etc/passwd 2>/dev/null | cut -d: -f1)
+
+    for user in \$passwd_users; do
+      # Check if has valid password in shadow
+      passwd=\$(grep \"^\$user:\" /etc/shadow 2>/dev/null | cut -d: -f2)
+      [ -z \"\$passwd\" ] || [ \"\$passwd\" = \"!\" ] || [ \"\$passwd\" = \"*\" ] && continue
+
+      # Check if user has alias in virtual with local target
+      has_local_target=0
+      alias_line=\$(grep \"^\$user[[:space:]]\" /etc/postfix/virtual.d/$domain 2>/dev/null | awk '{print \$2}')
+      if [ -n \"\$alias_line\" ]; then
+        for target in \$(echo \"\$alias_line\" | tr ',' ' '); do
+          # Skip if target has @ (external)
+          echo \"\$target\" | grep -q '@' && continue
+          # Skip keywords
+          echo \"\$target\" | grep -qE '^(REJECT|BOUNCE|OK|ENABLED)$' && continue
+          # Check if target exists in passwd with password
+          if grep -q \"^\$target:\" /etc/passwd 2>/dev/null; then
+            tgt_passwd=\$(grep \"^\$target:\" /etc/shadow 2>/dev/null | cut -d: -f2)
+            if [ -n \"\$tgt_passwd\" ] && [ \"\$tgt_passwd\" != \"!\" ] && [ \"\$tgt_passwd\" != \"*\" ]; then
+              has_local_target=1
+              break
+            fi
+          fi
+        done
+      fi
+
+      if [ \$has_local_target -eq 1 ]; then
+        regular=\$((regular + 1))
+      else
+        smtp_only=\$((smtp_only + 1))
+      fi
+    done
+
+    # Count aliases (excluding ENABLED, catch-all, and REJECT)
+    alias_count=\$(grep -vE 'ENABLED$|^@|REJECT$' /etc/postfix/virtual.d/$domain 2>/dev/null | grep -c '@') || alias_count=0
+
+    # Get catch-all
+    catchall=\$(grep '^@$domain' /etc/postfix/virtual.d/$domain 2>/dev/null | awk '{print \$2}')
+
+    echo \"\$regular \$smtp_only \$alias_count \$catchall\"
+  " </dev/null 2>/dev/null | head -1)
+
+  echo "$stats"
+}
+
+#==============================================================================
 # PHASE 0: DOMAIN INVENTORY
 #==============================================================================
 
@@ -244,9 +306,18 @@ list_all_domains() {
       # Check if MX is on magiiic.com
       echo "$mx" | grep -qi "magiiic" && status="active" || status="external"
 
-      # Count users on mungo (use head -1 to avoid SSH multiplexing duplicates)
-      users=$(ssh root@$OLDMX "grep -c '@$domain\\|[-]$domain' /etc/passwd 2>/dev/null" </dev/null 2>/dev/null | head -1)
-      [ -z "$users" ] && users=0
+      # Get domain stats
+      stats=$(count_domain_stats "$domain")
+      regular=$(echo "$stats" | awk '{print $1}')
+      smtp_only=$(echo "$stats" | awk '{print $2}')
+
+      # Format user count: X or X(+Y)
+      if [ "$smtp_only" != "0" ] && [ -n "$smtp_only" ]; then
+        users="$regular(+$smtp_only)"
+      else
+        users="$regular"
+      fi
+      [ -z "$users" ] && users="0"
 
       # Calculate size - look for domain email directory directly in /home/*/domains/
       # This is more accurate than counting user homedirs
@@ -270,8 +341,6 @@ list_all_domains() {
   log "Full report saved to: $TMP.report"
   log "Active domains: $(grep -c active $TMP.report)"
   log "Inactive/External domains: $(grep -c -E "inactive|external" $TMP.report)"
-
-  cat $TMP.report
 }
 
 #==============================================================================
@@ -299,7 +368,7 @@ collect_domain_data() {
   grep "@$domain:" "$TMP.$domain.passwd.all" > "$TMP.$domain.passwd" 2>/dev/null || true
 
   local user_count=$(wc -l < "$TMP.$domain.passwd")
-  log "Found $user_count users (IMAP accounts)"
+  log "Found $user_count total accounts"
 
   # Task 1.3: Collect passwords
   log "Collecting passwords..."
@@ -311,6 +380,11 @@ collect_domain_data() {
   # Task 1.4: Collect virtual/aliases
   log "Collecting aliases..."
   ssh root@$OLDMX "grep -v '^#\\|^$' /etc/postfix/virtual.d/$domain" > "$TMP.$domain.virtual" || fail 1 "Could not collect aliases"
+
+  # Now that we have virtual file, check for SMTP-only accounts
+  local stats=$(count_domain_stats "$domain")
+  local smtp_only_count=$(echo "$stats" | awk '{print $2}')
+  [ "$smtp_only_count" != "0" ] && [ -n "$smtp_only_count" ] && error_log "Found $smtp_only_count SMTP-only accounts (will be created with incoming REJECT)"
 
   # Task 1.5: Collect mail data locations
   log "Mapping maildirs..."
@@ -337,12 +411,16 @@ collect_domain_data() {
   local total_mb=$((total_bytes / 1024 / 1024))
   log "Total size: ${total_mb}M"
 
-  # Count aliases (excluding ENABLED line, catch-all, and REJECT)
-  local alias_count=$(grep -vE "ENABLED$|^@|REJECT$" "$TMP.$domain.virtual" 2>/dev/null | grep -c "@") || alias_count=0
-  local catchall=$(grep "^@$domain" "$TMP.$domain.virtual" | awk '{print $2}')
+  # Get domain stats using shared function
+  local stats=$(count_domain_stats "$domain")
+  local regular_count=$(echo "$stats" | awk '{print $1}')
+  local smtp_only_count=$(echo "$stats" | awk '{print $2}')
+  local alias_count=$(echo "$stats" | awk '{print $3}')
+  local catchall=$(echo "$stats" | awk '{print $4}')
 
   log "Pre-migration data collection complete"
-  log "  Users: $user_count"
+  log "  Regular mailboxes: $regular_count"
+  [ "$smtp_only_count" != "0" ] && log "  SMTP-only accounts: $smtp_only_count"
   log "  Aliases: $alias_count"
   [ -n "$catchall" ] && [ "$catchall" != "REJECT" ] && log "  Catch-all: $catchall"
   log "  Size: ${total_mb}M"
@@ -408,6 +486,12 @@ setup_mailcow_domain() {
 
 	# Get password hash from shadow
 	local pass_hash=$(grep "^$user:" "$TMP.$domain.shadow" | cut -d: -f2)
+
+	# Skip disabled accounts (! or * in shadow)
+	if [ -z "$pass_hash" ] || [ "$pass_hash" = "!" ] || [ "$pass_hash" = "*" ]; then
+		error_log "$full_email: skipping disabled account"
+		continue
+	fi
 
 	# Check hash compatibility
 	local hash_type=$(echo "$pass_hash" | cut -d'$' -f2)
@@ -737,10 +821,15 @@ elif [ "$1" = "--dry-run" ]; then
   log ""
   log "=== DRY-RUN SUMMARY ==="
   log "Domain: $DOMAIN"
-  log "Users: $(wc -l < "$TMP.$DOMAIN.passwd")"
 
-  alias_count=$(grep -vE "ENABLED$|^@|REJECT$" "$TMP.$DOMAIN.virtual" 2>/dev/null | grep -c "@") || alias_count=0
-  catchall=$(grep "^@$DOMAIN" "$TMP.$DOMAIN.virtual" | awk '{print $2}')
+  stats=$(count_domain_stats "$DOMAIN")
+  regular_count=$(echo "$stats" | awk '{print $1}')
+  smtp_only_count=$(echo "$stats" | awk '{print $2}')
+  alias_count=$(echo "$stats" | awk '{print $3}')
+  catchall=$(echo "$stats" | awk '{print $4}')
+
+  log "Regular mailboxes: $regular_count"
+  [ "$smtp_only_count" != "0" ] && log "SMTP-only accounts: $smtp_only_count"
   log "Aliases: $alias_count"
   [ -n "$catchall" ] && [ "$catchall" != "REJECT" ] && log "Catch-all: $catchall"
   if [ -f "$TMP.errors" ]; then
