@@ -1,0 +1,143 @@
+#!/bin/bash
+
+# Test Email Sender - Generate and send realistic test emails
+# Usage: send-test-email <recipient@domain> [count]
+
+set -e
+
+BASEDIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Load environment variables
+[ -f ~/.env ] && source ~/.env
+[ -f "$BASEDIR/.env" ] && source "$BASEDIR/.env"
+[ -f "$SCRIPT_DIR/.env" ] && source "$SCRIPT_DIR/.env"
+
+SAMPLES_FILE="$SCRIPT_DIR/email-samples"
+USE_FORTUNE="${USE_FORTUNE:-yes}"
+
+# Check if swaks is available
+if ! command -v swaks >/dev/null 2>&1; then
+  echo "Error: swaks is not installed" >&2
+  echo "Install it with: sudo apt install swaks" >&2
+  exit 1
+fi
+
+# Usage
+if [ -z "$1" ]; then
+  echo "Usage: $(basename $0) <recipient@domain> [count]"
+  echo ""
+  echo "  recipient@domain  Target email address"
+  echo "  count             Number of emails to send (default: 1)"
+  echo ""
+  echo "Environment variables:"
+  echo "  TEST_FROM_EMAILS  Comma-separated list of sender addresses"
+  echo "                    (default: facteur@<recipient-domain>)"
+  echo "  USE_FORTUNE       Use fortune for random text (default: yes)"
+  exit 1
+fi
+
+RECIPIENT="$1"
+COUNT="${2:-1}"
+
+# Extract domain from recipient
+DOMAIN="${RECIPIENT##*@}"
+
+# Build sender list
+if [ -n "$TEST_FROM_EMAILS" ]; then
+  IFS=',' read -ra FROM_LIST <<< "$TEST_FROM_EMAILS"
+else
+  FROM_LIST=("facteur@$DOMAIN")
+fi
+
+# Function to get random sender
+get_random_sender() {
+  local index=$((RANDOM % ${#FROM_LIST[@]}))
+  echo "${FROM_LIST[$index]}"
+}
+
+# Function to get random email from samples file
+get_random_sample() {
+  if [ ! -f "$SAMPLES_FILE" ]; then
+    echo "Error: $SAMPLES_FILE not found" >&2
+    return 1
+  fi
+
+  # Count entries (separated by %)
+  local total=$(grep -c "^%" "$SAMPLES_FILE")
+  total=$((total + 1))  # Add 1 for the last entry
+
+  # Pick random entry
+  local pick=$((RANDOM % total))
+
+  # Extract the entry
+  awk -v RS='%' -v n=$pick 'NR==n+1 {print; exit}' "$SAMPLES_FILE"
+}
+
+# Function to parse email sample
+parse_sample() {
+  local sample="$1"
+  local subject=$(echo "$sample" | grep "^SUBJECT:" | sed 's/^SUBJECT: *//')
+  local body=$(echo "$sample" | sed '/^SUBJECT:/d' | sed '/^$/d' | sed 's/^[[:space:]]*//')
+
+  echo "$subject"
+  echo "---BODY---"
+  echo "$body"
+}
+
+# Function to generate email from fortune
+generate_fortune_email() {
+  local subject=$(fortune -s | head -1 | cut -c1-60)
+  local body=$(fortune)
+
+  echo "$subject"
+  echo "---BODY---"
+  echo "$body"
+}
+
+# Function to send email
+send_email() {
+  local from="$1"
+  local to="$2"
+  local subject="$3"
+  local body="$4"
+
+  echo "Sending: [$from] -> [$to]: $subject"
+
+  # Send email with swaks
+  swaks --to "$to" \
+        --from "$from" \
+        --header "Subject: $subject" \
+        --body "$body" \
+        --silent 2
+}
+
+# Main loop
+for i in $(seq 1 "$COUNT"); do
+  FROM=$(get_random_sender)
+
+  # Choose content source
+  if [ "$USE_FORTUNE" = "yes" ] && command -v fortune >/dev/null 2>&1 && [ $((RANDOM % 2)) -eq 0 ]; then
+    # Use fortune (50% chance if available)
+    CONTENT=$(generate_fortune_email)
+  else
+    # Use samples file
+    SAMPLE=$(get_random_sample)
+    CONTENT=$(parse_sample "$SAMPLE")
+  fi
+
+  # Extract subject and body
+  SUBJECT=$(echo "$CONTENT" | head -1)
+  BODY=$(echo "$CONTENT" | sed '1,/---BODY---/d')
+
+  # Send email
+  send_email "$FROM" "$RECIPIENT" "$SUBJECT" "$BODY"
+
+  # Small delay between emails to avoid being too fast
+  if [ "$COUNT" -gt 1 ] && [ $i -lt "$COUNT" ]; then
+    sleep $((RANDOM % 3 + 1))
+  fi
+done
+
+echo ""
+echo "Sent $COUNT email(s) to $RECIPIENT"

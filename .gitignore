@@ -4,3 +4,5 @@ references/
 *.backup
 tmp/
 backups/
+.env
+*.log

@@ -1,0 +1,644 @@
+#!/bin/bash
+
+# Mail Migration Script: Postfix/Dovecot (mungo/hal) -> Mailcow (jerry)
+# Author: Olivier van Helden <olivier@van-helden.net>
+# Date: 2025-11-13
+
+DEBUG=yes
+DRY_RUN=no
+PGM=$(basename $0)
+TMP=$(mktemp /tmp/$PGM.XXXXXX)
+CACHE=/tmp/$PGM.cache
+NEW=/tmp/$PGM.new
+trap "rm -rf $TMP $TMP.*" EXIT
+
+. /opt/magic/bin/helpers
+
+USAGE="$PGM [--list-all | [--dry-run] <domain>]"
+HELP="
+  Mail migration from Postfix to Mailcow
+
+  --list-all          Scan all servers and produce domain inventory
+  --dry-run           Simulate migration without making changes
+  <domain>            Migrate specific domain
+
+  Examples:
+    $PGM --list-all
+    $PGM --dry-run example.com
+    $PGM example.com
+"
+
+# Hosts Configuration (should not be hardcoded here, but let's keep it for now)
+OLDMX=mungo.magiiic.com
+OLDRELAY=hal.magiiic.com
+NEWMX=jerry.magiiic.com
+NEWRELAY=mungo.magiiic.com
+NS="izia.magiiic.com"
+
+# Mailcow Configuration (this can stay )
+MAILCOW_DIR="/opt/mailcow-dockerized"
+VMAIL_VOL="/var/lib/docker/volumes/mailcowdockerized_vmail-vol-1/_data"
+
+# Read .env for any override and for mailcow key
+[ -f ~/.env ] && source ~/.env
+[ -f $BASEDIR/.env ] && source $BASEDIR/.env
+
+[ -z "$MAILCOW_API_KEY" ] && MAILCOW_API_KEY=$(docker exec mailcowdockerized-mysql-mailcow-1 \
+    mysql -u mailcow -p$(grep DBPASS $MAILCOW_DIR/mailcow.conf | cut -d= -f2) mailcow \
+    -sN -e "SELECT api_key FROM api WHERE active=1 LIMIT 1" 2>/dev/null)
+[ -z "$MAILCOW_API_KEY" ] && fail 1 "Could not find mailcow API key"
+
+# Cache directories
+mkdir -p $CACHE.domains $CACHE.servers
+
+# Check sudo access early
+if ! sudo -n true 2>/dev/null; then
+  fail 1 "This script requires passwordless sudo access. Please configure sudoers."
+fi
+
+log "Starting mail-migration-mailcow"
+
+#==============================================================================
+# HELPER FUNCTIONS
+#==============================================================================
+
+# Resolve hostname to canonical form: hostname -> IP -> reverse DNS
+resolve_canonical() {
+  local input="$1"
+  local cache_file="$CACHE.servers/$input"
+
+  # Use cache if exists and less than 1 hour old
+  if [ -f "$cache_file" ] && [ $(find "$cache_file" -mmin -60 2>/dev/null | wc -l) -gt 0 ]; then
+    cat "$cache_file"
+    return 0
+  fi
+
+  # If it's already an IP
+  if [[ "$input" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    local ip="$input"
+  else
+    # Resolve hostname to IP
+    local ip=$(dig +short "$input" A | head -1)
+  fi
+
+  [ -z "$ip" ] && return 1
+
+  # Reverse lookup to get canonical hostname
+  local canonical=$(dig +short -x "$ip" | sed 's/\.$//')
+  [ -z "$canonical" ] && canonical="$input"
+
+  # Return canonical|ip
+  local result="$canonical|$ip"
+  echo "$result" | tee "$cache_file"
+}
+
+# Compare two hostnames (resolves to canonical first)
+same_server() {
+  local canon1=$(resolve_canonical "$1")
+  local canon2=$(resolve_canonical "$2")
+  [ "$canon1" = "$canon2" ]
+}
+
+# Format size in bytes to human-readable format with adaptive units
+# Returns: - (no accounts), 123K, 456M, 78G
+format_size() {
+  local bytes="$1"
+  local users="$2"
+
+  # If no users, return dash
+  [ "$users" = "0" ] && echo "-" && return
+
+  # If 0 bytes, return 0K
+  [ -z "$bytes" ] || [ "$bytes" = "0" ] && echo "0K" && return
+
+  # Calculate appropriate unit
+  if [ $bytes -lt 1024 ]; then
+    echo "${bytes}B"
+  elif [ $bytes -lt 1048576 ]; then  # < 1M
+    echo "$((bytes / 1024))K"
+  elif [ $bytes -lt 1073741824 ]; then  # < 1G
+    echo "$((bytes / 1024 / 1024))M"
+  else
+    echo "$((bytes / 1024 / 1024 / 1024))G"
+  fi
+}
+
+# Execute command or just print it in dry-run mode
+run_cmd() {
+  if [ "$DRY_RUN" = "yes" ]; then
+    echo "[DRY-RUN] $@"
+  else
+    "$@"
+  fi
+}
+
+# Execute command with sudo
+run_sudo() {
+  if [ "$DRY_RUN" = "yes" ]; then
+    echo "[DRY-RUN] sudo $@"
+  else
+    sudo "$@"
+  fi
+}
+
+# SSH wrapper for dry-run mode
+run_ssh() {
+  if [ "$DRY_RUN" = "yes" ]; then
+    echo "[DRY-RUN] ssh $@"
+  else
+    ssh "$@"
+  fi
+}
+
+# API call wrapper for dry-run mode
+run_api() {
+  local method="$1"
+  local endpoint="$2"
+  shift 2
+  if [ "$DRY_RUN" = "yes" ]; then
+    echo "[DRY-RUN] curl -X $method https://$NEWMX/api/v1/$endpoint $@"
+  else
+    curl -X "$method" "https://$NEWMX/api/v1/$endpoint" "$@"
+  fi
+}
+
+#==============================================================================
+# PHASE 0: DOMAIN INVENTORY
+#==============================================================================
+
+list_all_domains() {
+  log "=== PHASE 0: Domain Inventory ==="
+
+  local all_domains="$NEW.all_domains"
+  > "$all_domains"
+
+  # Task 0.1: Collect from mungo
+  log "Scanning mungo..."
+  ssh root@$OLDMX "ls -1 /etc/postfix/virtual.d/ 2>/dev/null | grep -v '\\.moved$'" >> "$all_domains" 2>/dev/null || log "Warning: Could not access mungo"
+
+  # Task 0.2: Collect from hal
+  log "Scanning hal..."
+  ssh "root@$OLDRELAY" "ls -1 /etc/postfix/virtual.d/ 2>/dev/null" >> "$all_domains" 2>/dev/null || log "Warning: Could not access hal"
+
+  # Also try by IP
+  OLDRELAY_IP=$(dig +short "$OLDRELAY" A | head -1)
+  if [ -n "$OLDRELAY_IP" ]; then
+    ssh "root@$OLDRELAY_IP" "ls -1 /etc/postfix/virtual.d/ 2>/dev/null" >> "$all_domains" 2>/dev/null || true
+  fi
+
+  # Task 0.3: Collect from izia DNS
+  log "Scanning izia DNS..."
+  ssh "$NS" "cd /etc/bind/zones && ls -1 *.zone 2>/dev/null | sed 's/\\.zone$//' " 2>/dev/null | while read domain; do
+    # Check if MX points to magiiic.com
+    mx=$(ssh "$NS" "grep -E '^[[:space:]]*MX' /etc/bind/zones/$domain.zone 2>/dev/null" | grep -i magiiic)
+    [ -n "$mx" ] && echo "$domain"
+  done >> "$all_domains" 2>/dev/null || log "Warning: Could not access izia"
+
+  # Task 0.4: Deduplicate
+  sort -u "$all_domains" > "$NEW.unique_domains"
+
+  local total=$(wc -l < "$NEW.unique_domains")
+  log "Found $total unique domains"
+
+  # Task 0.5 & 0.6: Verify and collect info
+  log "Verifying domain status and collecting info..."
+
+  printf "%-30s %-6s %-8s %-25s %-10s\n" "DOMAIN" "USERS" "SIZE" "CURRENT_MX" "STATUS" | tee "$NEW.report"
+  printf "%-30s %-6s %-8s %-25s %-10s\n" "$(printf '%.0s-' {1..30})" "------" "--------" "-------------------------" "----------" | tee -a "$NEW.report"
+
+  while IFS= read -r domain; do
+    [ -z "$domain" ] && continue
+
+    # Check public DNS - sort MX by priority and take the lowest (primary)
+    mx=$(dig +short @8.8.8.8 "$domain" MX 2>/dev/null | sort -n | head -1 | awk '{print $2}' | sed 's/\.$//')
+    soa=$(dig +short @8.8.8.8 "$domain" SOA 2>/dev/null | head -1)
+
+    # Determine status
+    if [ -z "$mx" ] || [ -z "$soa" ]; then
+      status="inactive"
+      users=0
+      size_bytes="0"
+    else
+      # Check if MX is on magiiic.com
+      echo "$mx" | grep -qi "magiiic" && status="active" || status="external"
+
+      # Count users on mungo (use head -1 to avoid SSH multiplexing duplicates)
+      users=$(ssh root@$OLDMX "grep -c '@$domain\\|[-]$domain' /etc/passwd 2>/dev/null" </dev/null 2>/dev/null | head -1)
+      [ -z "$users" ] && users=0
+
+      # Calculate size - look for domain email directory directly in /home/*/domains/
+      # This is more accurate than counting user homedirs
+      size_bytes=$(ssh root@$OLDMX "find /home -type d -path '*/domains/$domain/email' -exec du -sb {} \; 2>/dev/null | cut -f1" </dev/null 2>/dev/null | head -1)
+      [ -z "$size_bytes" ] && size_bytes="0"
+    fi
+
+    # Format size with adaptive units
+    size=$(format_size "$size_bytes" "$users")
+
+    # Resolve MX to canonical
+    if [ -n "$mx" ]; then
+      mx_canon=$(resolve_canonical "$mx" 2>/dev/null | cut -d'|' -f1)
+      [ -n "$mx_canon" ] && mx="$mx_canon"
+    fi
+
+    printf "%-30s %-6s %-8s %-25s %-10s\n" "$domain" "$users" "$size" "${mx:-none}" "$status" | tee -a "$NEW.report"
+  done < "$NEW.unique_domains"
+
+  log ""
+  log "Full report saved to: $NEW.report"
+  log "Active domains: $(grep -c active "$NEW.report")"
+  log "Inactive/External domains: $(grep -c -E "inactive|external" "$NEW.report")"
+
+  cat "$NEW.report"
+}
+
+#==============================================================================
+# PHASE 1: PRE-MIGRATION
+#==============================================================================
+
+collect_domain_data() {
+  local domain="$1"
+
+  log "=== PHASE 1: Pre-Migration for $domain ==="
+
+  # Task 1.1: Validate domain
+  log "Validating domain on mungo..."
+  ssh root@$OLDMX "[ -f /etc/postfix/virtual.d/$domain ]" || fail 1 "Domain $domain not found on mungo"
+
+  # Check DNS SOA
+  local soa=$(dig +short @8.8.8.8 "$domain" SOA | head -1)
+  echo "$soa" | grep -q "ns1.magiiic.com" || log "Warning: SOA not on ns1.magiiic.com"
+
+  # Task 1.2: Collect users
+  log "Collecting users..."
+  ssh root@$OLDMX "grep '@$domain\\|[-]$domain' /etc/passwd" > "$CACHE.$domain.passwd.all" || fail 1 "Could not collect users"
+
+  # Keep only user@domain.tld format (not user-domain.tld) - these are the IMAP auth accounts
+  grep "@$domain:" "$CACHE.$domain.passwd.all" > "$CACHE.$domain.passwd"
+
+  local user_count=$(wc -l < "$CACHE.$domain.passwd")
+  log "Found $user_count users (IMAP accounts)"
+
+  # Task 1.3: Collect passwords
+  log "Collecting passwords..."
+  > "$CACHE.$domain.shadow"
+  while IFS=: read user rest; do
+    ssh root@$OLDMX "grep '^$user:' /etc/shadow | cut -d: -f1,2" >> "$CACHE.$domain.shadow"
+  done < "$CACHE.$domain.passwd"
+
+  # Task 1.4: Collect virtual/aliases
+  log "Collecting aliases..."
+  ssh root@$OLDMX "grep -v '^#\\|^$' /etc/postfix/virtual.d/$domain" > "$CACHE.$domain.virtual" || fail 1 "Could not collect aliases"
+
+  # Task 1.5: Collect mail data locations
+  log "Mapping maildirs..."
+  > "$CACHE.$domain.maildirs"
+  while IFS=: read user x uid gid gecos homedir shell; do
+    if [ -n "$homedir" ]; then
+      # Check for Maildir
+      if ssh root@$OLDMX "[ -d '$homedir/Maildir' ]" 2>/dev/null; then
+        echo "$user:$homedir/Maildir" >> "$CACHE.$domain.maildirs"
+      elif ssh root@$OLDMX "[ -d '$homedir' ]" 2>/dev/null; then
+        echo "$user:$homedir" >> "$CACHE.$domain.maildirs"
+      fi
+    fi
+  done < "$CACHE.$domain.passwd"
+
+  # Task 1.6: Calculate size
+  log "Calculating total size..."
+  local total_bytes=0
+  while IFS=: read user maildir; do
+    local bytes=$(ssh root@$OLDMX "du -sb '$maildir' 2>/dev/null | cut -f1" || echo 0)
+    total_bytes=$((total_bytes + bytes))
+  done < "$CACHE.$domain.maildirs"
+
+  local total_mb=$((total_bytes / 1024 / 1024))
+  log "Total size: ${total_mb}M"
+
+  log "Pre-migration data collection complete"
+  log "  Users: $user_count"
+  log "  Aliases: $(wc -l < "$CACHE.$domain.virtual")"
+  log "  Size: ${total_mb}M"
+}
+
+#==============================================================================
+# PHASE 2: MAILCOW SETUP
+#==============================================================================
+
+setup_mailcow_domain() {
+  local domain="$1"
+
+  log "=== PHASE 2: Mailcow Setup for $domain ==="
+
+  # Task 2.1: Get API key
+  log "Checking Mailcow API key..."
+  [ -z "$MAILCOW_API_KEY" ] && fail 1 "Could not retrieve Mailcow API key"
+
+  # Task 2.2: Add domain to Mailcow
+  log "Adding domain to Mailcow..."
+  run_api POST "add/domain" \
+    -H "X-API-Key: $MAILCOW_API_KEY" \
+    -H "Content-Type: application/json" \
+    -d "{\"domain\":\"$domain\",\"active\":1}"
+
+  # Task 2.3: Create mailboxes
+  log "Creating mailboxes..."
+  while IFS=: read user x uid gid gecos homedir shell; do
+    local username=$(echo "$user" | cut -d@ -f1 | sed 's/-.*$//')
+    local full_email="${username}@${domain}"
+
+    # Get password hash
+    local pass_hash=$(grep "^$user:" "$CACHE.$domain.shadow" | cut -d: -f2)
+
+    log "  Creating mailbox: $full_email"
+    run_api POST "add/mailbox" \
+      -H "X-API-Key: $MAILCOW_API_KEY" \
+      -H "Content-Type: application/json" \
+      -d "{\"local_part\":\"$username\",\"domain\":\"$domain\",\"password\":\"$pass_hash\",\"password2\":\"$pass_hash\",\"active\":1,\"quota\":0}"
+  done < "$CACHE.$domain.passwd"
+
+  # Task 2.4: Setup aliases
+  log "Setting up aliases..."
+  while IFS=$'\t' read source target; do
+    # Skip domain enable line
+    [[ "$source" =~ ENABLED$ ]] && continue
+
+    # Skip local aliases (user@domain -> user-domain) - not needed in mailcow
+    [[ "$target" =~ ^[^@]+$ ]] && [[ "$source" =~ @ ]] && continue
+
+    log "  Creating alias: $source → $target"
+    run_api POST "add/alias" \
+      -H "X-API-Key: $MAILCOW_API_KEY" \
+      -H "Content-Type: application/json" \
+      -d "{\"address\":\"$source\",\"goto\":\"$target\",\"active\":1}"
+  done < "$CACHE.$domain.virtual"
+
+  log "Mailcow setup complete"
+}
+
+#==============================================================================
+# PHASE 3: MAIL DATA MIGRATION
+#==============================================================================
+
+migrate_mail_data() {
+  local domain="$1"
+
+  log "=== PHASE 3: Mail Data Migration for $domain ==="
+
+  while IFS=: read user maildir; do
+    local username=$(echo "$user" | cut -d@ -f1 | sed 's/-.*$//')
+    local target_dir="$VMAIL_VOL/$domain/$username"
+
+    log "Migrating mail for $user..."
+    log "  Source: root@$OLDMX:$maildir"
+    log "  Target: $target_dir"
+
+    # Task 3.1: Create target directory
+    run_sudo mkdir -p "$target_dir"
+
+    # Task 3.2: Initial rsync (may take time with large mailboxes)
+    log "  First rsync (initial sync)..."
+    run_sudo rsync -Wavz --delete "$OLDMX:$maildir/" "$target_dir/"
+
+    # Task 3.3: Fix permissions (mailcow uses vmail user: 5000:5000)
+    run_sudo chown -R 5000:5000 "$target_dir"
+    run_sudo chmod -R 700 "$target_dir"
+
+  done < "$CACHE.$domain.maildirs"
+
+  log "Initial mail data migration complete"
+}
+
+#==============================================================================
+# PHASE 3B: FINAL SYNC (after relay mode)
+#==============================================================================
+
+final_sync_mail_data() {
+  local domain="$1"
+
+  log "=== PHASE 3B: Final Mail Sync for $domain ==="
+  log "Syncing mail received during migration window..."
+
+  while IFS=: read user maildir; do
+    local username=$(echo "$user" | cut -d@ -f1 | sed 's/-.*$//')
+    local target_dir="$VMAIL_VOL/$domain/$username"
+
+    log "  Final sync for $user..."
+    run_sudo rsync -Wavz --delete "$OLDMX:$maildir/" "$target_dir/"
+
+    # Fix permissions again
+    run_sudo chown -R 5000:5000 "$target_dir"
+
+  done < "$CACHE.$domain.maildirs"
+
+  log "Final mail sync complete"
+}
+
+#==============================================================================
+# PHASE 4: CONFIGURE OLDMX RELAY MODE
+#==============================================================================
+
+configure_relay_mode() {
+  local domain="$1"
+
+  log "=== PHASE 4: Configure OLDMX Relay Mode for $domain ==="
+
+  # Task 4.1: Move domain config to migrated
+  log "Moving domain config to migrated..."
+  run_ssh root@$OLDMX "mkdir -p /etc/postfix/migrated"
+  run_ssh root@$OLDMX "mv /etc/postfix/virtual.d/$domain /etc/postfix/migrated/"
+
+  # Task 4.2: Add domain to relay list (if not already present)
+  log "Adding domain to relay list..."
+  run_ssh root@$OLDMX "grep -q '^$domain ' /etc/postfix/relay 2>/dev/null || echo '$domain OK' >> /etc/postfix/relay"
+
+  # Task 4.3: Reload postfix
+  log "Reloading postfix on OLDMX..."
+  run_ssh root@$OLDMX "/opt/magic/bin/postfix-reload"
+
+  log "OLDMX relay mode configured"
+}
+
+#==============================================================================
+# PHASE 5: UPDATE DNS
+#==============================================================================
+
+update_dns() {
+  local domain="$1"
+
+  log "=== PHASE 5: Update DNS for $domain ==="
+
+  # Task 5.1: Backup current zone file
+  log "Backing up zone file..."
+  run_ssh root@$NS "cp /etc/bind/zones/$domain.zone /etc/bind/zones/$domain.zone.backup-$(date +%Y%m%d-%H%M%S)"
+
+  # Task 5.2: Update zone to use template include
+  log "Adding mail configuration include..."
+  log "Generating DNS changes..."
+
+  # Always create modified zone in /tmp for preview
+  ssh root@$NS "
+    cp /etc/bind/zones/$domain.zone /tmp/$domain.zone.new
+
+    # Remove old mail-related records (under both main \$ORIGIN and _tcp.\$ORIGIN)
+    sed -i '/\s*IN\s*MX\s/d' /tmp/$domain.zone.new
+    sed -i '/^mail\s.*\s\(A\|AAAA\|CNAME\)\s/d' /tmp/$domain.zone.new
+    sed -i '/^imap\s/d' /tmp/$domain.zone.new
+    sed -i '/^pop\s/d' /tmp/$domain.zone.new
+    sed -i '/^smtp\s/d' /tmp/$domain.zone.new
+    sed -i '/TXT.*\"v=spf1/d' /tmp/$domain.zone.new
+    sed -i '/_dmarc\s/d' /tmp/$domain.zone.new
+    sed -i '/dkim._domainkey\s/d' /tmp/$domain.zone.new
+    sed -i '/TXT.*\"mailconf=/d' /tmp/$domain.zone.new
+    sed -i '/^autoconfig\s/d' /tmp/$domain.zone.new
+    sed -i '/^autodiscover\s/d' /tmp/$domain.zone.new
+
+    # Remove _autoconfig and following continuation line
+    sed -i '/_autoconfig\s/,+1d' /tmp/$domain.zone.new
+    # Remove _autodiscover
+    sed -i '/_autodiscover\s/d' /tmp/$domain.zone.new
+    # Remove _submission
+    sed -i '/_submission\s/d' /tmp/$domain.zone.new
+    # Remove _imap, _imaps, _pop3, _pop3s
+    sed -i '/_imap\s/d' /tmp/$domain.zone.new
+    sed -i '/_imaps\s/d' /tmp/$domain.zone.new
+    sed -i '/_pop3\s/d' /tmp/$domain.zone.new
+    sed -i '/_pop3s\s/d' /tmp/$domain.zone.new
+    # Remove _caldav* and _carddav* with their continuation lines
+    sed -i '/_caldav\s/,+1d' /tmp/$domain.zone.new
+    sed -i '/_caldavs\s/,+1d' /tmp/$domain.zone.new
+    sed -i '/_carddav\s/,+1d' /tmp/$domain.zone.new
+    sed -i '/_carddavs\s/,+1d' /tmp/$domain.zone.new
+
+    # Remove any existing include
+    sed -i '/include-mx-jerry/d' /tmp/$domain.zone.new
+    sed -i '/Mail server configuration (jerry/d' /tmp/$domain.zone.new
+
+    # Increment serial (ensure it's higher than current)
+    SERIAL=\$(grep -oP '^\d{10}' /tmp/$domain.zone.new | head -1)
+    NEW_SERIAL=\$(date +%Y%m%d%H)
+    # If new serial is not greater than current, increment by 1
+    if [ \"\$NEW_SERIAL\" -le \"\$SERIAL\" ]; then
+      NEW_SERIAL=\$((SERIAL + 1))
+    fi
+    sed -i \"s/\$SERIAL/\$NEW_SERIAL/\" /tmp/$domain.zone.new
+
+    # Add include AFTER first \$ORIGIN domainname. (not after \$ORIGIN .)
+    sed -i '0,/^\$ORIGIN $domain\./s//&\\n; Mail server configuration (jerry.magiiic.com)\\n\$INCLUDE \"\/etc\/bind\/templates\/include-mx-jerry.zone\"/' /tmp/$domain.zone.new
+
+    echo ''
+    echo 'DNS changes to be applied:'
+    echo '======================================'
+    diff -u /etc/bind/zones/$domain.zone /tmp/$domain.zone.new || true
+    echo '======================================'
+    echo ''
+  " </dev/null
+
+  # Apply changes if not dry-run
+  run_ssh root@$NS "cp /tmp/$domain.zone.new /etc/bind/zones/$domain.zone"
+
+  # Task 5.3: Reload bind
+  log "Reloading bind..."
+  run_ssh root@$NS "rndc reload $domain"
+
+  log "DNS updated"
+}
+
+#==============================================================================
+# PHASE 6: VERIFICATION
+#==============================================================================
+
+verify_migration() {
+  local domain="$1"
+
+  log "=== PHASE 6: Migration Verification for $domain ==="
+
+  # Task 4.1: Verify mailboxes exist
+  log "Verifying mailboxes..."
+  local mailbox_count=$(wc -l < "$CACHE.$domain.passwd")
+  log "  Expected mailboxes: $mailbox_count"
+
+  # Task 4.2: Verify mail data
+  log "Verifying mail data..."
+  while IFS=: read user maildir; do
+    local username=$(echo "$user" | cut -d@ -f1 | sed 's/-.*$//')
+    local target_dir="$VMAIL_VOL/$domain/$username"
+
+    if [ "$DRY_RUN" = "yes" ]; then
+      log "[DRY-RUN] Skipping verification for $target_dir"
+    else
+      if [ -d "$target_dir" ]; then
+        local msg_count=$(find "$target_dir" -type f -name "*.eml" 2>/dev/null | wc -l)
+        log "  $user: $msg_count messages"
+      else
+        log "  WARNING: $target_dir not found"
+      fi
+    fi
+  done < "$CACHE.$domain.maildirs"
+
+  log "Verification complete"
+}
+
+#==============================================================================
+# MAIN
+#==============================================================================
+
+# Parse arguments
+if [ "$1" = "--list-all" ]; then
+  list_all_domains
+  end 0 "Inventory complete"
+elif [ "$1" = "--dry-run" ]; then
+  DRY_RUN=yes
+  shift
+  [ -z "$1" ] && fail 1 "--dry-run requires a domain argument"
+  DOMAIN="$1"
+  log "=== DRY-RUN MODE: Simulating migration for $DOMAIN ==="
+  log ""
+
+  # Run all phases
+  collect_domain_data "$DOMAIN"
+  setup_mailcow_domain "$DOMAIN"
+  migrate_mail_data "$DOMAIN"
+  configure_relay_mode "$DOMAIN"
+  final_sync_mail_data "$DOMAIN"
+  update_dns "$DOMAIN"
+  verify_migration "$DOMAIN"
+
+  log ""
+  log "=== DRY-RUN SUMMARY ==="
+  log "Domain: $DOMAIN"
+  log "Users: $(wc -l < "$CACHE.$DOMAIN.passwd")"
+  log "Aliases: $(wc -l < "$CACHE.$DOMAIN.virtual")"
+  log ""
+  log "Review the commands above to verify they are correct."
+  log "When ready, run without --dry-run to execute the migration."
+
+  end 0 "Dry-run complete for $DOMAIN"
+elif [ -n "$1" ]; then
+  DOMAIN="$1"
+  log "Migrating domain: $DOMAIN"
+
+  # Run all phases
+  collect_domain_data "$DOMAIN"
+  setup_mailcow_domain "$DOMAIN"
+  migrate_mail_data "$DOMAIN"
+  configure_relay_mode "$DOMAIN"
+  final_sync_mail_data "$DOMAIN"
+  update_dns "$DOMAIN"
+  verify_migration "$DOMAIN"
+
+  log ""
+  log "=== MIGRATION SUMMARY ==="
+  log "Domain: $DOMAIN"
+  log "Users: $(wc -l < "$CACHE.$DOMAIN.passwd")"
+  log "Aliases: $(wc -l < "$CACHE.$DOMAIN.virtual")"
+  log ""
+  log "Migration complete!"
+  log "DNS changes may take up to 24h to propagate."
+  log "Monitor logs and test email delivery."
+
+  end 0 "Migration complete for $DOMAIN"
+else
+  usage
+  end 1 "Missing argument"
+fi
