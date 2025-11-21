@@ -423,11 +423,11 @@ setup_mailcow_domain() {
       -H "X-API-Key: $MAILCOW_API_KEY" \
       -H "Content-Type: application/json" \
       -d "{\"address\":\"$source\",\"goto\":\"$target\",\"active\":1}"
+  done < "$TMP.$domain.virtual"
 
-  # Restart services to apply changes
+  # Restart services once after all mailboxes and aliases are created
   log "Restarting SOGo and certificate services..."
   cd /opt/mailcow-dockerized && run_cmd docker compose restart sogo-mailcow acme-mailcow nginx-mailcow >/dev/null 2>&1
-  done < "$TMP.$domain.virtual"
 
   log "Mailcow setup complete"
 }
