@@ -276,12 +276,12 @@ collect_domain_data() {
   local soa=$(dig +short @8.8.8.8 "$domain" SOA | head -1)
   echo "$soa" | grep -q "ns1.magiiic.com" || log "Warning: SOA not on ns1.magiiic.com"
 
-  # Task 1.2: Collect users
+  # Task 1.2: Collect users (may be empty for alias-only domains)
   log "Collecting users..."
-  ssh root@$OLDMX "grep '@$domain\\|[-]$domain' /etc/passwd" > "$TMP.$domain.passwd.all" || fail 1 "Could not collect users"
+  ssh root@$OLDMX "grep '@$domain\\|[-]$domain' /etc/passwd" > "$TMP.$domain.passwd.all" 2>/dev/null || true
 
   # Keep only user@domain.tld format (not user-domain.tld) - these are the IMAP auth accounts
-  grep "@$domain:" "$TMP.$domain.passwd.all" > "$TMP.$domain.passwd"
+  grep "@$domain:" "$TMP.$domain.passwd.all" > "$TMP.$domain.passwd" 2>/dev/null || true
 
   local user_count=$(wc -l < "$TMP.$domain.passwd")
   log "Found $user_count users (IMAP accounts)"
@@ -469,7 +469,7 @@ migrate_mail_data() {
     run_sudo rsync -Wavz --delete "$OLDMX:$maildir/" "$target_dir/"
 
     # Task 3.3: Fix permissions (mailcow uses vmail user: 5000:5000)
-    run_sudo chown -R 5000:5000 "$target_dir"
+    run_sudo chown -R 5000:5000 "$VMAIL_VOL/$domain"
     run_sudo chmod -R 700 "$target_dir"
 
   done < "$TMP.$domain.maildirs"
