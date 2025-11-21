@@ -430,6 +430,26 @@ setup_mailcow_domain() {
     # Skip if source equals the only target (mailbox already exists)
     [ "$source" = "$filtered_target" ] && continue
 
+    # Skip REJECT rules (mailcow rejects unknown recipients by default)
+    [ "$filtered_target" = "REJECT" ] && continue
+
+    # Handle domain alias (catch-all @domain → @target.domain)
+    if [[ "$source" =~ ^@ ]] && [[ "$filtered_target" =~ ^@ ]]; then
+      local target_domain="${filtered_target#@}"
+      log "  Creating domain alias: $source → $filtered_target"
+      local result=$(run_api POST "add/alias-domain" \
+        -H "X-API-Key: $MAILCOW_API_KEY" \
+        -H "Content-Type: application/json" \
+        -d "{\"alias_domain\":\"$domain\",\"target_domain\":\"$target_domain\"}")
+      if echo "$result" | grep -q "access_denied\|danger"; then
+          warning="⚠️  target domain $target_domain may not exist locally"
+          log "$domain: $warning"
+          echo "$(date '+%Y-%m-%d %H:%M:%S') - $domain - catch-all alias not set:" >> "$ERROR_LOG"
+          echo  "  $domain: $warning" >> "$ERROR_LOG"
+      fi
+      continue
+    fi
+
     log "  Creating alias: $source → $filtered_target"
     run_api POST "add/alias" \
       -H "X-API-Key: $MAILCOW_API_KEY" \
