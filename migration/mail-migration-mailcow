@@ -337,8 +337,8 @@ collect_domain_data() {
   local total_mb=$((total_bytes / 1024 / 1024))
   log "Total size: ${total_mb}M"
 
-  # Count aliases (excluding ENABLED line and catch-all)
-  local alias_count=$(grep -cvE "ENABLED$|^@" "$TMP.$domain.virtual" 2>/dev/null) || alias_count=0
+  # Count aliases (excluding ENABLED line, catch-all, and REJECT)
+  local alias_count=$(grep -vE "ENABLED$|^@|REJECT$" "$TMP.$domain.virtual" 2>/dev/null | grep -c "@") || alias_count=0
   local catchall=$(grep "^@$domain" "$TMP.$domain.virtual" | awk '{print $2}')
 
   log "Pre-migration data collection complete"
@@ -739,7 +739,7 @@ elif [ "$1" = "--dry-run" ]; then
   log "Domain: $DOMAIN"
   log "Users: $(wc -l < "$TMP.$DOMAIN.passwd")"
 
-  alias_count=$(grep -cvE "ENABLED$|^@" "$TMP.$DOMAIN.virtual" 2>/dev/null) || alias_count=0
+  alias_count=$(grep -vE "ENABLED$|^@|REJECT$" "$TMP.$DOMAIN.virtual" 2>/dev/null | grep -c "@") || alias_count=0
   catchall=$(grep "^@$DOMAIN" "$TMP.$DOMAIN.virtual" | awk '{print $2}')
   log "Aliases: $alias_count"
   [ -n "$catchall" ] && [ "$catchall" != "REJECT" ] && log "Catch-all: $catchall"
@@ -770,7 +770,7 @@ elif [ -n "$1" ]; then
   log "Domain: $DOMAIN"
   log "Users: $(wc -l < "$TMP.$DOMAIN.passwd")"
 
-  alias_count=$(grep -cvE "ENABLED$|^@" "$TMP.$DOMAIN.virtual" 2>/dev/null) || alias_count=0
+  alias_count=$(grep -vE "ENABLED$|^@|REJECT$" "$TMP.$DOMAIN.virtual" 2>/dev/null | grep -c "@") || alias_count=0
   catchall=$(grep "^@$DOMAIN" "$TMP.$DOMAIN.virtual" | awk '{print $2}')
   log "Aliases: $alias_count"
   [ -n "$catchall" ] && [ "$catchall" != "REJECT" ] && log "Catch-all: $catchall"
