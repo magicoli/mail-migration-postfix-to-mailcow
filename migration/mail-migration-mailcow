@@ -344,7 +344,7 @@ collect_domain_data() {
   log "Pre-migration data collection complete"
   log "  Users: $user_count"
   log "  Aliases: $alias_count"
-  [ -n "$catchall" ] && log "  Catch-all: $catchall"
+  [ -n "$catchall" ] && [ "$catchall" != "REJECT" ] && log "  Catch-all: $catchall"
   log "  Size: ${total_mb}M"
 }
 
@@ -381,7 +381,7 @@ setup_mailcow_domain() {
 			  -H "X-API-Key: $MAILCOW_API_KEY" \
 			  -H "Content-Type: application/json" \
 			  -d "{\"alias_domain\":\"$domain\",\"target_domain\":\"$target_domain\"}")
-			if [ "$result" = "success" ]; then
+			if echo "$result" | grep -qE '"type":"success"|^success$'; then
 			  log "Alias-domain created successfully"
 			  ALIAS_DOMAIN_ONLY="yes"
 			  return 0
@@ -727,7 +727,7 @@ elif [ "$1" = "--dry-run" ]; then
 
   # Run all phases
   collect_domain_data "$DOMAIN"
-  setup_mailcow_domain "$DOMAIN"
+  setup_mailcow_domain "$DOMAIN" || { log "Migration aborted due to error"; exit 1; }
   migrate_mail_data "$DOMAIN"
   configure_relay_mode "$DOMAIN"
   final_sync_mail_data "$DOMAIN"
@@ -742,7 +742,7 @@ elif [ "$1" = "--dry-run" ]; then
   alias_count=$(grep -cvE "ENABLED$|^@" "$TMP.$DOMAIN.virtual" 2>/dev/null) || alias_count=0
   catchall=$(grep "^@$DOMAIN" "$TMP.$DOMAIN.virtual" | awk '{print $2}')
   log "Aliases: $alias_count"
-  [ -n "$catchall" ] && log "Catch-all: $catchall"
+  [ -n "$catchall" ] && [ "$catchall" != "REJECT" ] && log "Catch-all: $catchall"
   if [ -f "$TMP.errors" ]; then
     log "Warnings:"
     while read err; do log "  $err"; done < "$TMP.errors"
@@ -758,7 +758,7 @@ elif [ -n "$1" ]; then
 
   # Run all phases
   collect_domain_data "$DOMAIN"
-  setup_mailcow_domain "$DOMAIN"
+  setup_mailcow_domain "$DOMAIN" || { log "Migration aborted due to error"; exit 1; }
   migrate_mail_data "$DOMAIN"
   configure_relay_mode "$DOMAIN"
   final_sync_mail_data "$DOMAIN"
@@ -773,7 +773,7 @@ elif [ -n "$1" ]; then
   alias_count=$(grep -cvE "ENABLED$|^@" "$TMP.$DOMAIN.virtual" 2>/dev/null) || alias_count=0
   catchall=$(grep "^@$DOMAIN" "$TMP.$DOMAIN.virtual" | awk '{print $2}')
   log "Aliases: $alias_count"
-  [ -n "$catchall" ] && log "Catch-all: $catchall"
+  [ -n "$catchall" ] && [ "$catchall" != "REJECT" ] && log "Catch-all: $catchall"
 
   # Display errors summary
   if [ -f "$TMP.errors" ]; then
