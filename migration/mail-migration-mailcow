@@ -415,14 +415,26 @@ setup_mailcow_domain() {
     # Skip domain enable line
     [[ "$source" =~ ENABLED$ ]] && continue
 
-    # Skip local aliases (user@domain -> user-domain) - not needed in mailcow
-    [[ "$target" =~ ^[^@]+$ ]] && [[ "$source" =~ @ ]] && continue
+    # Filter out local aliases (user-domain without @) from targets
+    # Keep only real email addresses from comma-separated list
+    filtered_target=""
+    IFS=',' read -ra targets <<< "$target"
+    for t in "${targets[@]}"; do
+      # Skip if no @ (local alias like user-domain)
+      [[ "$t" =~ @ ]] && filtered_target="${filtered_target:+$filtered_target,}$t"
+    done
 
-    log "  Creating alias: $source → $target"
+    # Skip if no valid targets remain
+    [ -z "$filtered_target" ] && continue
+
+    # Skip if source equals the only target (mailbox already exists)
+    [ "$source" = "$filtered_target" ] && continue
+
+    log "  Creating alias: $source → $filtered_target"
     run_api POST "add/alias" \
       -H "X-API-Key: $MAILCOW_API_KEY" \
       -H "Content-Type: application/json" \
-      -d "{\"address\":\"$source\",\"goto\":\"$target\",\"active\":1}"
+      -d "{\"address\":\"$source\",\"goto\":\"$filtered_target\",\"active\":1}"
   done < "$TMP.$domain.virtual"
 
   # Restart services once after all mailboxes and aliases are created
