@@ -602,16 +602,11 @@ update_dns() {
 
   # Task 5.3: Reload bind (handle dynamic zones with inline-signing)
   log "Reloading bind..."
-  if [ "$DRY_RUN" = "yes" ]; then
-    echo "[DRY-RUN] ssh root@$NS rndc reload $domain"
-  else
-    # Try reload first, if it fails (dynamic zone), use freeze/thaw
-    if ! ssh root@$NS "rndc reload $domain" </dev/null 2>&1 | grep -q "dynamic zone"; then
-      log "  Standard reload successful"
-    else
-      log "  Dynamic zone detected, using freeze/thaw method..."
-      ssh root@$NS "rndc freeze $domain && rndc thaw $domain" </dev/null
-    fi
+  DNS_RELOAD_FAILED=""
+  # Try reload first, if it fails (dynamic zone), use freeze/thaw
+  if ! run_ssh root@$NS "rndc reload $domain || { rndc freeze $domain && rndc thaw $domain; }" </dev/null; then
+      DNS_RELOAD_FAILED="yes"
+      log "  ⚠️  WARNING: DNS reload failed for $domain"
   fi
 
   log "DNS updated"
@@ -729,6 +724,12 @@ elif [ -n "$1" ]; then
   fi
 
   log "Aliases: $(wc -l < "$TMP.$DOMAIN.virtual")"
+
+  # Show DNS reload warning if failed
+  if [ -n "$DNS_RELOAD_FAILED" ]; then
+    log "⚠️  DNS reload failed - manual intervention required"
+  fi
+
   log "========================================"
   log "Migration complete!"
   log "DNS changes may take up to 24h to propagate."
