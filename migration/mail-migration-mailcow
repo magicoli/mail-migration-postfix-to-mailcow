@@ -3,6 +3,9 @@
 # Mail Migration Script: Postfix/Dovecot (mungo/hal) -> Mailcow (jerry)
 # Author: Olivier van Helden <olivier@van-helden.net>
 # Date: 2025-11-13
+#
+# Attention: use run_cmd, run_ssh, run_sudo and run_api whenever possible
+# as they handle DRY_RUN status, do avoid multiplacing dry-run tests.
 
 DEBUG=yes
 DRY_RUN=no
@@ -134,7 +137,7 @@ format_size() {
 # Execute command or just print it in dry-run mode
 run_cmd() {
   if [ "$DRY_RUN" = "yes" ]; then
-    echo "[DRY-RUN] $@"
+    echo "[DRY-RUN] $@" >&2
   else
     "$@"
   fi
@@ -143,7 +146,7 @@ run_cmd() {
 # Execute command with sudo
 run_sudo() {
   if [ "$DRY_RUN" = "yes" ]; then
-    echo "[DRY-RUN] sudo $@"
+    echo "[DRY-RUN] sudo $@" >&2
   else
     sudo "$@"
   fi
@@ -152,7 +155,7 @@ run_sudo() {
 # SSH wrapper for dry-run mode
 run_ssh() {
   if [ "$DRY_RUN" = "yes" ]; then
-    echo "[DRY-RUN] ssh $@"
+    echo "[DRY-RUN] ssh $@" >&2
   else
     ssh "$@"
   fi
@@ -164,9 +167,21 @@ run_api() {
   local endpoint="$2"
   shift 2
   if [ "$DRY_RUN" = "yes" ]; then
-    echo "[DRY-RUN] curl -X $method https://$NEWMX/api/v1/$endpoint $@"
+    echo "[DRY-RUN] curl -X $method https://$NEWMX/api/v1/$endpoint $@" >&2
+    echo "success"
   else
     curl -X "$method" "https://$NEWMX/api/v1/$endpoint" "$@"
+  fi
+}
+
+# Log error to temp file (for summary), display it, and persist to ERROR_LOG if not dry-run
+error_log() {
+  local msg="$1"
+  echo "$msg" | grep -q "⚠️" || msg="⚠️  $msg"
+  echo "$msg" >> "$TMP.errors"
+  log "  $msg"
+  if [ "$DRY_RUN" != "yes" ]; then
+    echo "$(date '+%Y-%m-%d %H:%M:%S') $msg" >> "$ERROR_LOG"
   fi
 }
 
@@ -322,9 +337,14 @@ collect_domain_data() {
   local total_mb=$((total_bytes / 1024 / 1024))
   log "Total size: ${total_mb}M"
 
+  # Count aliases (excluding ENABLED line and catch-all)
+  local alias_count=$(grep -cvE "ENABLED$|^@" "$TMP.$domain.virtual" 2>/dev/null) || alias_count=0
+  local catchall=$(grep "^@$domain" "$TMP.$domain.virtual" | awk '{print $2}')
+
   log "Pre-migration data collection complete"
   log "  Users: $user_count"
-  log "  Aliases: $(wc -l < "$TMP.$domain.virtual")"
+  log "  Aliases: $alias_count"
+  [ -n "$catchall" ] && log "  Catch-all: $catchall"
   log "  Size: ${total_mb}M"
 }
 
@@ -333,135 +353,147 @@ collect_domain_data() {
 #==============================================================================
 
 setup_mailcow_domain() {
-  local domain="$1"
+	local domain="$1"
 
-  log "=== PHASE 2: Mailcow Setup for $domain ==="
+	log "=== PHASE 2: Mailcow Setup for $domain ==="
 
-  # Task 2.1: Get API key
-  log "Checking Mailcow API key..."
-  [ -z "$MAILCOW_API_KEY" ] && fail 1 "Could not retrieve Mailcow API key"
+	# Task 2.1: Get API key
+	log "Checking Mailcow API key..."
+	[ -z "$MAILCOW_API_KEY" ] && fail 1 "Could not retrieve Mailcow API key"
 
-  # Task 2.2: Add domain to Mailcow
-  log "Adding domain to Mailcow..."
-  run_api POST "add/domain" \
-    -H "X-API-Key: $MAILCOW_API_KEY" \
-    -H "Content-Type: application/json" \
-    -d "{\"domain\":\"$domain\",\"active\":1}"
+	# Check if this is a pure alias-domain (only catch-all @domain → @target, no mailboxes/aliases)
+	local user_count=$(wc -l < "$TMP.$domain.passwd")
+	local catchall_target=$(grep "^@$domain" "$TMP.$domain.virtual" | awk '{print $2}' | grep "^@")
+	local other_aliases=$(grep -v "^@\|ENABLED$\|REJECT$" "$TMP.$domain.virtual" | grep -c "@" || true)
 
-  # Task 2.3: Create mailboxes
-  log "Creating mailboxes..."
-  > "$TMP.$domain.user_status"
-  while IFS=: read user x uid gid gecos homedir shell; do
-    local username=$(echo "$user" | cut -d@ -f1 | sed 's/-.*$//')
-    local full_email="${username}@${domain}"
+	if [ "$user_count" -eq 0 ] && [ -n "$catchall_target" ] && [ "$other_aliases" -eq 0 ]; then
+		# Pure alias-domain: create as alias-domain, not regular domain
+		local target_domain="${catchall_target#@}"
+		log "Creating as alias-domain: $domain → $target_domain"
+		# Check if target domain exists locally
+		local target_check=$(curl -s -H "X-API-Key: $MAILCOW_API_KEY" \
+		  "https://$NEWMX/api/v1/get/domain/$target_domain")
+		if ! echo "$target_check" | grep -q '"domain_name"'; then
+			error_log "$domain → $target_domain: domain alias cannot be set, target domain doesn't exist locally"
+			# Do not abort, the error is logged but the domain must still be migrated without the catch-all alias
+		else
+			local result=$(run_api POST "add/alias-domain" \
+			  -H "X-API-Key: $MAILCOW_API_KEY" \
+			  -H "Content-Type: application/json" \
+			  -d "{\"alias_domain\":\"$domain\",\"target_domain\":\"$target_domain\"}")
+			if [ "$result" = "success" ]; then
+			  log "Alias-domain created successfully"
+			  ALIAS_DOMAIN_ONLY="yes"
+			  return 0
+			else
+			  error_log "$domain → $target_domain: alias-domain failed ($result)"
+			  return 1
+			fi
+		fi
+	fi
 
-    # Get password hash from shadow
-    local pass_hash=$(grep "^$user:" "$TMP.$domain.shadow" | cut -d: -f2)
+	# Task 2.2: Add domain to Mailcow
+	log "Adding domain to Mailcow..."
+	run_api POST "add/domain" \
+	-H "X-API-Key: $MAILCOW_API_KEY" \
+	-H "Content-Type: application/json" \
+	-d "{\"domain\":\"$domain\",\"active\":1}"
 
-    # Check hash compatibility
-    local hash_type=$(echo "$pass_hash" | cut -d'$' -f2)
-    local mailcow_hash=""
-    local hash_compatible=true
-    local user_status="OK"
+	# Task 2.3: Create mailboxes
+	log "Creating mailboxes..."
 
-    case "$hash_type" in
-      6|2a|2y)
-        # SHA512-CRYPT or Blowfish - compatible
-        mailcow_hash="{CRYPT}${pass_hash}"
-        ;;
-      y)
-        # yescrypt - NOT supported by Mailcow/Dovecot
-        hash_compatible=false
-        user_status="⚠️  incompatible hash, no password sync"
-        log "  ⚠️  WARNING: $full_email has yescrypt hash (unsupported) - password sync skipped"
-        ;;
-      *)
-        log "  ⚠️  WARNING: $full_email has unknown hash type '$hash_type' - attempting anyway"
-        mailcow_hash="{CRYPT}${pass_hash}"
-        ;;
-    esac
+	while IFS=: read user x uid gid gecos homedir shell; do
+	local username=$(echo "$user" | cut -d@ -f1 | sed 's/-.*$//')
+	local full_email="${username}@${domain}"
 
-    # Save user status for summary
-    echo "$full_email:$user_status" >> "$TMP.$domain.user_status"
+	# Get password hash from shadow
+	local pass_hash=$(grep "^$user:" "$TMP.$domain.shadow" | cut -d: -f2)
 
-    log "  Creating mailbox: $full_email"
-    # Create mailbox with temporary password (API doesn't accept custom hashes)
-    run_api POST "add/mailbox" \
-      -H "X-API-Key: $MAILCOW_API_KEY" \
-      -H "Content-Type: application/json" \
-      -d "{\"local_part\":\"$username\",\"domain\":\"$domain\",\"password\":\"TempPass123!\",\"password2\":\"TempPass123!\",\"active\":1,\"quota\":0}"
+	# Check hash compatibility
+	local hash_type=$(echo "$pass_hash" | cut -d'$' -f2)
+	local mailcow_hash=""
+	local hash_compatible=true
 
-    # Update password hash directly in MySQL (only if compatible)
-    if [ "$hash_compatible" = true ]; then
-        if [ "$DRY_RUN" = "yes" ]; then
-          echo "[DRY-RUN] docker exec mailcowdockerized-mysql-mailcow-1 mysql -u mailcow -p\"${MAILCOW_DBPASS}\" mailcow -e \"UPDATE mailbox SET password='${mailcow_hash}' WHERE username='${full_email}';\" 2>/dev/null"
-        else
-          echo "UPDATE mailbox SET password='${mailcow_hash}' WHERE username='${full_email}';" | \
-            docker exec -i mailcowdockerized-mysql-mailcow-1 mysql -u mailcow -p"${MAILCOW_DBPASS}" mailcow 2>/dev/null
-        fi
-    fi
-  done < "$TMP.$domain.passwd"
+	case "$hash_type" in
+		6|2a|2y)
+		# SHA512-CRYPT or Blowfish - compatible
+		mailcow_hash="{CRYPT}${pass_hash}"
+		log "$full_email: OK"
+		;;
+		y)
+		# yescrypt - NOT supported by Mailcow/Dovecot
+		hash_compatible=false
+		error_log "$full_email: unsupported yescrypt hash, password sync skipped"
+		;;
+		*)
+		error_log "$full_email: unknown hash type '$hash_type' password sync attempted, manual verification required"
+		mailcow_hash="{CRYPT}${pass_hash}"
+		;;
+	esac
 
-  # Save errors to persistent log
-  if [ "$DRY_RUN" != "yes" ]; then
-    if grep -q "⚠️" "$TMP.$domain.user_status" 2>/dev/null; then
-      echo "$(date '+%Y-%m-%d %H:%M:%S') - $domain - Password migration errors:" >> "$ERROR_LOG"
-      grep "⚠️" "$TMP.$domain.user_status" | while IFS=: read email status; do
-        echo "  $email: $status" >> "$ERROR_LOG"
-      done
-    fi
-  fi
-  while IFS=$'\t' read source target; do
-    # Skip domain enable line
-    [[ "$source" =~ ENABLED$ ]] && continue
+	log "  Creating mailbox: $full_email"
+	# Create mailbox with temporary password (API doesn't accept custom hashes)
+	run_api POST "add/mailbox" \
+		-H "X-API-Key: $MAILCOW_API_KEY" \
+		-H "Content-Type: application/json" \
+		-d "{\"local_part\":\"$username\",\"domain\":\"$domain\",\"password\":\"TempPass123!\",\"password2\":\"TempPass123!\",\"active\":1,\"quota\":0}"
 
-    # Filter out local aliases (user-domain without @) from targets
-    # Keep only real email addresses from comma-separated list
-    filtered_target=""
-    IFS=',' read -ra targets <<< "$target"
-    for t in "${targets[@]}"; do
-      # Skip if no @ (local alias like user-domain)
-      [[ "$t" =~ @ ]] && filtered_target="${filtered_target:+$filtered_target,}$t"
-    done
+	# Update password hash directly in MySQL (only if compatible)
+	if [ "$hash_compatible" = true ]; then
+		if [ "$DRY_RUN" = "yes" ]; then
+			echo "[DRY-RUN] docker exec mailcowdockerized-mysql-mailcow-1 mysql -u mailcow -p\"${MAILCOW_DBPASS}\" mailcow -e \"UPDATE mailbox SET password='${mailcow_hash}' WHERE username='${full_email}';\" 2>/dev/null"
+		else
+			echo "UPDATE mailbox SET password='${mailcow_hash}' WHERE username='${full_email}';" | \
+			docker exec -i mailcowdockerized-mysql-mailcow-1 mysql -u mailcow -p"${MAILCOW_DBPASS}" mailcow 2>/dev/null
+		fi
+	fi
+	done < "$TMP.$domain.passwd"
 
-    # Skip if no valid targets remain
-    [ -z "$filtered_target" ] && continue
+	while IFS=$'\t' read source target; do
+	# Skip domain enable line
+	[[ "$source" =~ ENABLED$ ]] && continue
 
-    # Skip if source equals the only target (mailbox already exists)
-    [ "$source" = "$filtered_target" ] && continue
+	# Filter out local aliases (user-domain without @) from targets
+	# Keep only real email addresses from comma-separated list
+	filtered_target=""
+	IFS=',' read -ra targets <<< "$target"
+	for t in "${targets[@]}"; do
+		# Skip if no @ (local alias like user-domain)
+		[[ "$t" =~ @ ]] && filtered_target="${filtered_target:+$filtered_target,}$t"
+	done
 
-    # Skip REJECT rules (mailcow rejects unknown recipients by default)
-    [ "$filtered_target" = "REJECT" ] && continue
+	# Skip if no valid targets remain
+	[ -z "$filtered_target" ] && continue
 
-    # Handle domain alias (catch-all @domain → @target.domain)
-    if [[ "$source" =~ ^@ ]] && [[ "$filtered_target" =~ ^@ ]]; then
-      local target_domain="${filtered_target#@}"
-      log "  Creating domain alias: $source → $filtered_target"
-      local result=$(run_api POST "add/alias-domain" \
-        -H "X-API-Key: $MAILCOW_API_KEY" \
-        -H "Content-Type: application/json" \
-        -d "{\"alias_domain\":\"$domain\",\"target_domain\":\"$target_domain\"}")
-      if echo "$result" | grep -q "access_denied\|danger"; then
-          warning="⚠️  target domain $target_domain may not exist locally"
-          log "$domain: $warning"
-          echo "$(date '+%Y-%m-%d %H:%M:%S') - $domain - catch-all alias not set:" >> "$ERROR_LOG"
-          echo  "  $domain: $warning" >> "$ERROR_LOG"
-      fi
-      continue
-    fi
+	# Skip if source equals the only target (mailbox already exists)
+	[ "$source" = "$filtered_target" ] && continue
 
-    log "  Creating alias: $source → $filtered_target"
-    run_api POST "add/alias" \
-      -H "X-API-Key: $MAILCOW_API_KEY" \
-      -H "Content-Type: application/json" \
-      -d "{\"address\":\"$source\",\"goto\":\"$filtered_target\",\"active\":1}"
-  done < "$TMP.$domain.virtual"
+	# Skip REJECT rules (mailcow rejects unknown recipients by default)
+	[ "$filtered_target" = "REJECT" ] && continue
 
-  # Restart services once after all mailboxes and aliases are created
-  log "Restarting SOGo and certificate services..."
-  cd /opt/mailcow-dockerized && run_cmd docker compose restart sogo-mailcow acme-mailcow nginx-mailcow >/dev/null 2>&1
+	# Handle domain catch-all (@domain → @target.domain)
+	# Pure alias-domains are handled earlier; if we get here either:
+	# - domain has mailboxes/aliases (Mailcow doesn't support catch-all + mailboxes)
+	# - alias-domain creation failed (already logged)
+	# In both cases, skip silently (error already logged if needed)
+	if [[ "$source" =~ ^@ ]] && [[ "$filtered_target" =~ ^@ ]]; then
+		[ "$user_count" -gt 0 ] || [ "$other_aliases" -gt 0 ] && \
+			error_log "$domain → ${filtered_target#@}: catch-all ignored (domain has mailboxes/aliases)"
+		continue
+	fi
 
-  log "Mailcow setup complete"
+	log "  Creating alias: $source → $filtered_target"
+	run_api POST "add/alias" \
+		-H "X-API-Key: $MAILCOW_API_KEY" \
+		-H "Content-Type: application/json" \
+		-d "{\"address\":\"$source\",\"goto\":\"$filtered_target\",\"active\":1}"
+	done < "$TMP.$domain.virtual"
+
+	# Restart services once after all mailboxes and aliases are created
+	log "Restarting SOGo and certificate services..."
+	cd /opt/mailcow-dockerized && run_cmd docker compose restart sogo-mailcow acme-mailcow nginx-mailcow >/dev/null 2>&1
+
+	log "Mailcow setup complete"
 }
 
 #==============================================================================
@@ -634,11 +666,9 @@ update_dns() {
 
   # Task 5.3: Reload bind (handle dynamic zones with inline-signing)
   log "Reloading bind..."
-  DNS_RELOAD_FAILED=""
   # Try reload first, if it fails (dynamic zone), use freeze/thaw
   if ! run_ssh root@$NS "rndc reload $domain || { rndc freeze $domain && rndc thaw $domain; }" </dev/null; then
-      DNS_RELOAD_FAILED="yes"
-      log "  ⚠️  WARNING: DNS reload failed for $domain"
+    error_log "$domain: DNS reload failed - manual intervention required"
   fi
 
   log "DNS updated"
@@ -709,18 +739,14 @@ elif [ "$1" = "--dry-run" ]; then
   log "Domain: $DOMAIN"
   log "Users: $(wc -l < "$TMP.$DOMAIN.passwd")"
 
-  # Show status for each user
-  if [ -f "$TMP.$DOMAIN.user_status" ]; then
-    while IFS=: read email status; do
-      if [ "$status" = "OK" ]; then
-        log "$email: OK"
-      else
-        log "$email: $status"
-      fi
-    done < "$TMP.$DOMAIN.user_status"
+  alias_count=$(grep -cvE "ENABLED$|^@" "$TMP.$DOMAIN.virtual" 2>/dev/null) || alias_count=0
+  catchall=$(grep "^@$DOMAIN" "$TMP.$DOMAIN.virtual" | awk '{print $2}')
+  log "Aliases: $alias_count"
+  [ -n "$catchall" ] && log "Catch-all: $catchall"
+  if [ -f "$TMP.errors" ]; then
+    log "Warnings:"
+    while read err; do log "  $err"; done < "$TMP.errors"
   fi
-
-  log "Aliases: $(wc -l < "$TMP.$DOMAIN.virtual")"
   log "========================================"
   log "Review the commands above to verify they are correct."
   log "When ready, run without --dry-run to execute the migration."
@@ -744,22 +770,16 @@ elif [ -n "$1" ]; then
   log "Domain: $DOMAIN"
   log "Users: $(wc -l < "$TMP.$DOMAIN.passwd")"
 
-  # Show status for each user
-  if [ -f "$TMP.$DOMAIN.user_status" ]; then
-    while IFS=: read email status; do
-      if [ "$status" = "OK" ]; then
-        log "$email: OK"
-      else
-        log "$email: $status"
-      fi
-    done < "$TMP.$DOMAIN.user_status"
-  fi
+  alias_count=$(grep -cvE "ENABLED$|^@" "$TMP.$DOMAIN.virtual" 2>/dev/null) || alias_count=0
+  catchall=$(grep "^@$DOMAIN" "$TMP.$DOMAIN.virtual" | awk '{print $2}')
+  log "Aliases: $alias_count"
+  [ -n "$catchall" ] && log "Catch-all: $catchall"
 
-  log "Aliases: $(wc -l < "$TMP.$DOMAIN.virtual")"
-
-  # Show DNS reload warning if failed
-  if [ -n "$DNS_RELOAD_FAILED" ]; then
-    log "⚠️  DNS reload failed - manual intervention required"
+  # Display errors summary
+  if [ -f "$TMP.errors" ]; then
+      count=$(cat "$TMP.errors" | wc -l)
+    log "$count Warnings/Errors"
+    cat "$TMP.errors"
   fi
 
   log "========================================"
