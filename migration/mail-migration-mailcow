@@ -195,7 +195,7 @@ error_log() {
 count_domain_stats() {
   local domain="$1"
 
-  # Count mailboxes: regular (with local target in virtual) + SMTP-only (no local target)
+  # Count mailboxes: regular (with local target in virtual) + No-reply (no local target)
   local stats=$(ssh root@$OLDMX "
     regular=0
     smtp_only=0
@@ -208,7 +208,10 @@ count_domain_stats() {
       passwd=\$(grep \"^\$user:\" /etc/shadow 2>/dev/null | cut -d: -f2)
       [ -z \"\$passwd\" ] || [ \"\$passwd\" = \"!\" ] || [ \"\$passwd\" = \"*\" ] && continue
 
-      # Check if user has alias in virtual with local target
+      # Get user's UID
+      user_uid=\$(grep \"^\$user:\" /etc/passwd 2>/dev/null | cut -d: -f3)
+
+      # Check if user has alias in virtual with local target (same UID)
       has_local_target=0
       alias_line=\$(grep \"^\$user[[:space:]]\" /etc/postfix/virtual.d/$domain 2>/dev/null | awk '{print \$2}')
       if [ -n \"\$alias_line\" ]; then
@@ -217,10 +220,12 @@ count_domain_stats() {
           echo \"\$target\" | grep -q '@' && continue
           # Skip keywords
           echo \"\$target\" | grep -qE '^(REJECT|BOUNCE|OK|ENABLED)$' && continue
-          # Check if target exists in passwd with password
+          # Check if target exists in passwd and has same UID (=same user)
           if grep -q \"^\$target:\" /etc/passwd 2>/dev/null; then
+            tgt_uid=\$(grep \"^\$target:\" /etc/passwd 2>/dev/null | cut -d: -f3)
             tgt_passwd=\$(grep \"^\$target:\" /etc/shadow 2>/dev/null | cut -d: -f2)
-            if [ -n \"\$tgt_passwd\" ] && [ \"\$tgt_passwd\" != \"!\" ] && [ \"\$tgt_passwd\" != \"*\" ]; then
+            # Target must have same UID and valid password
+            if [ \"\$tgt_uid\" = \"\$user_uid\" ] && [ -n \"\$tgt_passwd\" ] && [ \"\$tgt_passwd\" != \"!\" ] && [ \"\$tgt_passwd\" != \"*\" ]; then
               has_local_target=1
               break
             fi
@@ -381,10 +386,51 @@ collect_domain_data() {
   log "Collecting aliases..."
   ssh root@$OLDMX "grep -v '^#\\|^$' /etc/postfix/virtual.d/$domain" > "$TMP.$domain.virtual" || fail 1 "Could not collect aliases"
 
-  # Now that we have virtual file, check for SMTP-only accounts
+  # Now that we have virtual file, check for No-reply addresses
   local stats=$(count_domain_stats "$domain")
   local smtp_only_count=$(echo "$stats" | awk '{print $2}')
-  [ "$smtp_only_count" != "0" ] && [ -n "$smtp_only_count" ] && error_log "Found $smtp_only_count SMTP-only accounts (will be created with incoming REJECT)"
+
+  # Collect No-reply address list
+  > "$TMP.$domain.smtp_only"
+  if [ "$smtp_only_count" != "0" ] && [ -n "$smtp_only_count" ]; then
+    while IFS=: read user x uid rest; do
+      # Check if has valid password in shadow
+      passwd=$(grep "^$user:" "$TMP.$domain.shadow" | cut -d: -f2)
+      [ -z "$passwd" ] || [ "$passwd" = "!" ] || [ "$passwd" = "*" ] && continue
+
+      # Check if user has alias in virtual with local target (same UID)
+      has_local_target=0
+      alias_line=$(grep "^$user[[:space:]]" "$TMP.$domain.virtual" 2>/dev/null | awk '{print $2}')
+      if [ -n "$alias_line" ]; then
+        for target in $(echo "$alias_line" | tr ',' ' '); do
+          # Skip if target has @ (external)
+          echo "$target" | grep -q '@' && continue
+          # Skip keywords
+          echo "$target" | grep -qE '^(REJECT|BOUNCE|OK|ENABLED)$' && continue
+          # Check if target exists in passwd and has same UID (=same user)
+          if grep -q "^$target:" "$TMP.$domain.passwd" 2>/dev/null; then
+            tgt_uid=$(grep "^$target:" "$TMP.$domain.passwd" 2>/dev/null | cut -d: -f3)
+            tgt_passwd=$(grep "^$target:" "$TMP.$domain.shadow" 2>/dev/null | cut -d: -f2)
+            # Target must have same UID and valid password
+            if [ "$tgt_uid" = "$uid" ] && [ -n "$tgt_passwd" ] && [ "$tgt_passwd" != "!" ] && [ "$tgt_passwd" != "*" ]; then
+              has_local_target=1
+              break
+            fi
+          fi
+        done
+      fi
+
+      # If no local target, it's No-reply
+      if [ $has_local_target -eq 0 ]; then
+        echo "$user" >> "$TMP.$domain.smtp_only"
+      fi
+    done < "$TMP.$domain.passwd"
+
+    # Log with list (one line per account)
+    while read smtp_user; do
+      error_log "$smtp_user: No-reply address (incoming REJECT)"
+    done < "$TMP.$domain.smtp_only"
+  fi
 
   # Task 1.5: Collect mail data locations
   log "Mapping maildirs..."
@@ -420,7 +466,7 @@ collect_domain_data() {
 
   log "Pre-migration data collection complete"
   log "  Regular mailboxes: $regular_count"
-  [ "$smtp_only_count" != "0" ] && log "  SMTP-only accounts: $smtp_only_count"
+  [ "$smtp_only_count" != "0" ] && log "  No-reply addresses: $smtp_only_count"
   log "  Aliases: $alias_count"
   [ -n "$catchall" ] && [ "$catchall" != "REJECT" ] && log "  Catch-all: $catchall"
   log "  Size: ${total_mb}M"
@@ -493,6 +539,12 @@ setup_mailcow_domain() {
 		continue
 	fi
 
+	# Check if this is an No-reply address
+	local is_smtp_only=false
+	if [ -f "$TMP.$domain.smtp_only" ]; then
+		grep -q "^$user$" "$TMP.$domain.smtp_only" && is_smtp_only=true
+	fi
+
 	# Check hash compatibility
 	local hash_type=$(echo "$pass_hash" | cut -d'$' -f2)
 	local mailcow_hash=""
@@ -515,7 +567,7 @@ setup_mailcow_domain() {
 		;;
 	esac
 
-	log "  Creating mailbox: $full_email"
+	log "  Creating mailbox: $full_email$([ "$is_smtp_only" = true ] && echo " (No-reply)")"
 	# Create mailbox with temporary password (API doesn't accept custom hashes)
 	run_api POST "add/mailbox" \
 		-H "X-API-Key: $MAILCOW_API_KEY" \
@@ -528,6 +580,20 @@ setup_mailcow_domain() {
 			echo "[DRY-RUN] docker exec mailcowdockerized-mysql-mailcow-1 mysql -u mailcow -p\"${MAILCOW_DBPASS}\" mailcow -e \"UPDATE mailbox SET password='${mailcow_hash}' WHERE username='${full_email}';\" 2>/dev/null"
 		else
 			echo "UPDATE mailbox SET password='${mailcow_hash}' WHERE username='${full_email}';" | \
+			docker exec -i mailcowdockerized-mysql-mailcow-1 mysql -u mailcow -p"${MAILCOW_DBPASS}" mailcow 2>/dev/null
+		fi
+	fi
+
+	# Configure No-reply address with incoming reject filter (via MySQL)
+	if [ "$is_smtp_only" = true ]; then
+		local sieve_script='require ["reject"];
+reject "This is a send-only email address. Messages sent to this address are not accepted.";'
+
+		if [ "$DRY_RUN" = "yes" ]; then
+			echo "[DRY-RUN] INSERT INTO sieve_before (username, script_name, script_data) VALUES ('$full_email', 'active', 'reject incoming')"
+		else
+			# Insert reject rule into MySQL sieve_before table
+			echo "INSERT INTO sieve_before (username, script_name, script_data) VALUES ('$full_email', 'active', '$sieve_script') ON DUPLICATE KEY UPDATE script_data='$sieve_script';" | \
 			docker exec -i mailcowdockerized-mysql-mailcow-1 mysql -u mailcow -p"${MAILCOW_DBPASS}" mailcow 2>/dev/null
 		fi
 	fi
@@ -575,7 +641,16 @@ setup_mailcow_domain() {
 
 	# Restart services once after all mailboxes and aliases are created
 	log "Restarting SOGo and certificate services..."
+	DOCKER_CERT_RESTART="cd /opt/mailcow-dockerized && docker compose restart acme-mailcow nginx-mailcow >/dev/null 2>&1"
 	cd /opt/mailcow-dockerized && run_cmd docker compose restart sogo-mailcow acme-mailcow nginx-mailcow >/dev/null 2>&1
+
+	# Schedule delayed restart for certificate regeneration (DNS may not be ready immediately)
+	log "Scheduling certificate service restart in 5 minutes..."
+	if [ "$DRY_RUN" = "yes" ]; then
+		echo "[DRY-RUN] echo '$DOCKER_CERT_RESTART' | at now + 5 minutes"
+	else
+		echo "$DOCKER_CERT_RESTART" | at now + 5 minutes 2>&1 | grep -i "job\|scheduled" | head -1
+	fi
 
 	log "Mailcow setup complete"
 }
@@ -685,7 +760,8 @@ update_dns() {
     cp /etc/bind/zones/$domain.zone /tmp/$domain.zone.new
 
     # Remove old mail-related records (under both main \$ORIGIN and _tcp.\$ORIGIN)
-    sed -i '/\s*IN\s*MX\s/d' /tmp/$domain.zone.new
+    # MX records can appear with or without explicit 'IN' keyword
+    sed -i '/\s*\(IN\s\+\)\?MX\s/d' /tmp/$domain.zone.new
     sed -i '/^mail\s.*\s\(A\|AAAA\|CNAME\)\s/d' /tmp/$domain.zone.new
     sed -i '/^imap\s/d' /tmp/$domain.zone.new
     sed -i '/^pop\s/d' /tmp/$domain.zone.new
@@ -744,6 +820,15 @@ update_dns() {
     echo '======================================'
     echo ''
   " </dev/null
+
+  # Validate zone file syntax before applying
+  log "Validating new zone file..."
+  if ! ssh root@$NS "named-checkzone $domain /tmp/$domain.zone.new >/dev/null 2>&1" </dev/null; then
+    ssh root@$NS "named-checkzone $domain /tmp/$domain.zone.new" </dev/null 2>&1 | head -20
+    error_log "$domain: Zone file validation failed - DNS update aborted"
+    fail 1 "Zone file syntax error detected by named-checkzone. Please review the output above."
+  fi
+  log "Zone file validation passed"
 
   # Apply changes if not dry-run
   run_ssh root@$NS "cp /tmp/$domain.zone.new /etc/bind/zones/$domain.zone"
@@ -829,7 +914,7 @@ elif [ "$1" = "--dry-run" ]; then
   catchall=$(echo "$stats" | awk '{print $4}')
 
   log "Regular mailboxes: $regular_count"
-  [ "$smtp_only_count" != "0" ] && log "SMTP-only accounts: $smtp_only_count"
+  [ "$smtp_only_count" != "0" ] && log "No-reply addresses: $smtp_only_count"
   log "Aliases: $alias_count"
   [ -n "$catchall" ] && [ "$catchall" != "REJECT" ] && log "Catch-all: $catchall"
   if [ -f "$TMP.errors" ]; then
