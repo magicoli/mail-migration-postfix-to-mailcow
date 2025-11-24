@@ -1,7 +1,7 @@
 #!/bin/bash
 
-# Mail Migration Script: Postfix/Dovecot (mungo/hal) -> Mailcow (jerry)
-# Author: Olivier van Helden <olivier@van-helden.net>
+# Mail Migration Script: Postfix/Dovecot to Mailcow
+# Author: https://github.com/OpenSimpleOrg/mail-migration-postfix-to-mailcow
 # Date: 2025-11-13
 #
 # Attention: use run_cmd, run_ssh, run_sudo and run_api whenever possible
@@ -9,7 +9,6 @@
 
 ## Using set -euo pipefail IS CRITICAL, do not remove it. The script HAS TO
 # fail and exit immediately if any command fails.
-set -euo pipefail
 
 DEBUG=yes
 DRY_RUN=no
@@ -17,8 +16,13 @@ PGM=$(basename $0)
 TMP=$(mktemp /tmp/$PGM.XXXXXX)
 CACHE=$TMP.cache # We don't cache result between calls, always fresh results
 
-. /opt/magic/bin/helpers
+# Source helper functions
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BASEDIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+. "$BASEDIR/lib/helpers"
+
 trap "rm -rf $TMP $TMP.*" EXIT
+set -euo pipefail
 
 USAGE="$PGM [--list-all | [--dry-run] <domain>]"
 HELP="
@@ -40,14 +44,14 @@ HELP="
 
 # Hosts Configuration (should not be hardcoded here, but let's keep it for now)
 # TODO: if not set, use dig MX to get OLDMX AND OLDRELAY if domain is provided, abort with message otherwise
-OLDMX=${OLDMX:-mungo.magiiic.com}
-OLDRELAY=${OLDRELAY:-hal.magiiic.com}
+OLDMX=${OLDMX:-oldmx.example.com}
+OLDRELAY=${OLDRELAY:-relay.example.com}
 # TODO: if NEWMX not set, add simple warning, notify fallback to hostname
 NEWMX=${NEWMX:-$(hostname -f)}
 # TODO: if NEWRELAY not set, add simple warning, notify fallback to OLDMX
 NEWRELAY=${NEWRELAY:-$OLDMX}
 # TODO: if not set, use dig NS to get name server if domain is provided, abort with error otherwise
-NS="izia.magiiic.com"
+NS=${NS:-ns1.example.com}
 
 # Mailcow Configuration (this can stay, related to this installation framework)
 MAILCOW_DIR="/opt/mailcow-dockerized"
@@ -180,6 +184,7 @@ run_api() {
 
 # Log error to temp file (for summary), display it, and persist to ERROR_LOG if not dry-run
 error_log() {
+	[ -z "$1" ] && retur
   local msg="$1"
   echo "$msg" | grep -q "⚠️" || msg="⚠️  $msg"
   echo "$msg" >> "$TMP.errors"
@@ -265,9 +270,9 @@ list_all_domains() {
 
   > $TMP.all_domains
 
-  # Task 0.1: Collect from mungo
-  log "Scanning mungo..."
-  ssh root@$OLDMX "ls -1 /etc/postfix/virtual.d/ 2>/dev/null | grep -v '\\.moved$'" >> $TMP.all_domains 2>/dev/null || log "Warning: Could not access mungo"
+  # Task 0.1: Collect from old mail server
+  log "Scanning old mail server..."
+  ssh root@$OLDMX "ls -1 /etc/postfix/virtual.d/ 2>/dev/null | grep -v '\\.moved$'" >> $TMP.all_domains 2>/dev/null || log "Warning: Could not access old mail server"
 
   # Task 0.2: Collect from hal
   log "Scanning hal..."
@@ -282,8 +287,8 @@ list_all_domains() {
   # Task 0.3: Collect from izia DNS
   log "Scanning izia DNS..."
   ssh "$NS" "cd /etc/bind/zones && ls -1 *.zone 2>/dev/null | sed 's/\\.zone$//' " 2>/dev/null | while read domain; do
-    # Check if MX points to magiiic.com
-    mx=$(ssh "$NS" "grep -E '^[[:space:]]*MX' /etc/bind/zones/$domain.zone 2>/dev/null" | grep -i magiiic)
+    # Check if MX points to our servers
+    mx=$(ssh "$NS" "grep -E '^[[:space:]]*MX' /etc/bind/zones/$domain.zone 2>/dev/null" | grep -i "$(echo $OLDMX | cut -d. -f2-)")
     [ -n "$mx" ] && echo "$domain"
   done >> $TMP.all_domains 2>/dev/null || log "Warning: Could not access izia"
 
@@ -312,8 +317,8 @@ list_all_domains() {
       users=0
       size_bytes="0"
     else
-      # Check if MX is on magiiic.com
-      echo "$mx" | grep -qi "magiiic" && status="active" || status="external"
+      # Check if MX is on our infrastructure
+      echo "$mx" | grep -qi "$(echo $OLDMX | cut -d. -f2-)" && status="active" || status="external"
 
       # Get domain stats
       stats=$(count_domain_stats "$domain")
@@ -362,12 +367,12 @@ collect_domain_data() {
   log "=== PHASE 1: Pre-Migration for $domain ==="
 
   # Task 1.1: Validate domain
-  log "Validating domain on mungo..."
-  ssh root@$OLDMX "[ -f /etc/postfix/virtual.d/$domain ]" </dev/null || fail 1 "Domain $domain not found on mungo"
+  log "Validating domain on old server..."
+  ssh root@$OLDMX "[ -f /etc/postfix/virtual.d/$domain ]" </dev/null || fail 1 "Domain $domain not found on old server"
 
   # Check DNS SOA
   local soa=$(dig +short @8.8.8.8 "$domain" SOA | head -1)
-  echo "$soa" | grep -q "ns1.magiiic.com" || log "Warning: SOA not on ns1.magiiic.com"
+  echo "$soa" | grep -q "$NS" || log "Warning: SOA not on $NS"
 
   # Task 1.2: Collect users (may be empty for alias-only domains)
   log "Collecting users..."
@@ -737,7 +742,7 @@ configure_relay_mode() {
 
   # Task 4.3: Reload postfix
   log "Reloading postfix on $OLDMX..."
-  run_ssh root@$OLDMX "/opt/magic/bin/postfix-reload"
+  run_ssh root@$OLDMX "postfix reload"
 
   log "$OLDMX relay mode configured"
 }
@@ -795,8 +800,8 @@ update_dns() {
     sed -i '/_carddavs\s/,+1d' /tmp/$domain.zone.new
 
     # Remove any existing include
-    sed -i '/include-mx-jerry/d' /tmp/$domain.zone.new
-    sed -i '/Mail server configuration (jerry/d' /tmp/$domain.zone.new
+    sed -i '/include-mx-newmx/d' /tmp/$domain.zone.new
+    sed -i '/Mail server configuration (newmx/d' /tmp/$domain.zone.new
 
     # Increment serial (ensure it's higher than current)
     SERIAL=\$(grep -oP '^[0-9]{10}' /tmp/$domain.zone.new | head -1)
@@ -811,10 +816,10 @@ update_dns() {
     # Add include: try after \$ORIGIN domain., or after NS records if no \$ORIGIN
     if grep -q \"^\\\$ORIGIN \$domain\\.\" /tmp/$domain.zone.new; then
       # Has explicit \$ORIGIN domain.
-      sed -i '0,/^\$ORIGIN $domain\./s//&\\n; Mail server configuration (jerry.magiiic.com)\\n\$INCLUDE \"\/etc\/bind\/templates\/include-mx-jerry.zone\"/' /tmp/$domain.zone.new
+      sed -i '0,/^\$ORIGIN $domain\./s//&\\n; Mail server configuration ('$NEWMX')\\n\$INCLUDE \"\/etc\/bind\/templates\/include-mx-newmx.zone\"/' /tmp/$domain.zone.new
     else
       # No explicit \$ORIGIN domain., add after last NS record
-      sed -i '/IN.*NS.*ns2\\.magiiic\\.com\\./a\\; Mail server configuration (jerry.magiiic.com)\\n\$INCLUDE \"/etc/bind/templates/include-mx-jerry.zone\"' /tmp/$domain.zone.new
+      sed -i '/IN.*NS.*'$(echo $NS | sed 's/ns1/ns2/' | sed 's/\./\\./g')'\\./a\\; Mail server configuration ('$NEWMX')\\n\$INCLUDE \"/etc/bind/templates/include-mx-newmx.zone\"' /tmp/$domain.zone.new
     fi
 
     echo ''

@@ -1,0 +1,70 @@
+#!/bin/bash
+
+# Helper functions for mail migration scripts
+# Simplified version with only necessary functions
+
+# Program name (set by calling script)
+PGM=${PGM:-$(basename $0)}
+
+# Colors (can be disabled by setting COLOR_HIGHLIGHT="" and COLOR_NORMAL="")
+COLOR_HIGHLIGHT="${COLOR_HIGHLIGHT:-\033[1;31m}"
+COLOR_NORMAL="${COLOR_NORMAL:-\033[0m}"
+
+# Log function - outputs to stderr
+# Usage: log "message"
+# Usage: log 123 "error message" (with error number)
+log() {
+	[ -z "$1" ] && return
+
+	# Check if first argument is a number (error code)
+	ERRNUM=$(echo "$1" | grep "^[0-9]\+$" || true)
+
+	if [ -n "$ERRNUM" ]; then
+		shift
+		echo -e "${COLOR_HIGHLIGHT}$PGM: <$ERRNUM>${COLOR_NORMAL} $*" >&2
+	elif [ "$DEBUG" = "yes" ]; then
+		echo "$PGM: $*" >&2
+	fi
+}
+
+# End function - exit with error code and optional message
+# Usage: end [error_code] ["message"]
+end() {
+	local ERRNUM=0
+
+	if [ -n "$1" ]; then
+		# Check if first arg is a number
+		if echo "$1" | grep -q "^[0-9]\+$"; then
+			ERRNUM=$1
+			shift
+		fi
+	fi
+
+	if [ "$ERRNUM" -ne 0 ]; then
+		log $ERRNUM "$@"
+	elif [ -n "$1" ]; then
+		log "$@"
+	fi
+
+	exit $ERRNUM
+}
+
+# Fail function - exit with error code (default 1)
+# Usage: fail [error_code] "message"
+# Usage: fail "message" (defaults to error code 1)
+fail() {
+	local ERRNUM=1
+
+	if [ -n "$1" ]; then
+		# Check if first arg is a number
+		if echo "$1" | grep -q "^[0-9]\+$"; then
+			ERRNUM=$1
+			shift
+		fi
+	fi
+
+	end $ERRNUM "$@"
+}
+
+# Export functions if needed
+export -f log end fail

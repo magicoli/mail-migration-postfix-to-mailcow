@@ -1,50 +1,93 @@
 # Mailcow Server installation, setup and migration from standard postfix/dovecot
 
-**Servers:** mungo.magiiic.com → jerry.magiiic.com | **DNS:** izia (ns1.magiiic.com)  
+**DISCLAIMER**: YOUR MILEAGE MAY VARY. REVIEW ANY SCRIPTS BEFORE USING IT.
+
+This is the memo of steps to migrate from standard postfix/dovecot to mailcow. It is not 
+a comprehensive guide, but might help you get started with the migration process.
+Feel free to contribute to this guide by submitting pull requests.
+
+**Note:** This guide assumes you have a basic understanding of Linux and Docker.
+
+**Servers:** oldmx.example.com → newmx.example.com | **DNS:** ns1 (ns1.example.com)  
 **Scope:** ~50 domains, ~40 mailboxes, ~300 aliases  
 **Updated:** 2025-11-13
 
 ---
 
+## Important Prerequisites & Warnings
+
+⚠️ **CRITICAL: Check disk space before migration!**
+
+The migration script will fail if the destination volume runs out of space during rsync operations. While it would normally stop with an error message, it would leave the destination volume in an inconsistent state, while the source might already be marked as already migrated, complicating further troubleshooting.
+
+**Before starting migration:**
+1. Estimate total mail data size on oldmx: `du -sh /home/*/Maildir`
+2. Add at least 20% margin for indexes, temporary files, and growth
+3. Ensure Docker volume has sufficient space:
+   ```bash
+   df -h /var/lib/docker/volumes
+   ```
+4. If needed, expand the volume BEFORE migrating large domains
+
+**Script execution location:**
+- All scripts must be executed FROM the new Mailcow server (newmx)
+- Scripts require SSH root access to oldmx and the DNS server (ns1)
+
+**Error handling:**
+- The migration script uses `set -euo pipefail` and will **immediately stop on any error**
+- This is a safety feature to prevent silent failures and incomplete migrations
+- Always check logs after migration to ensure completion
+
+**Post-migration verification:**
+- Use `tests/check-missing-mails-by-id` to verify mail integrity by comparing Maildir unique IDs
+- This catches incomplete rsync operations that might have failed due to disk space or other issues
+
+---
+
 ## Infrastructure
 
-### Mungo (Current)
+### Original mail server
 - Users: `/etc/passwd`, `/etc/shadow`, `/etc/group`
 - Maildirs: `/home/<user>@<domain>/` or `/home/<user>-<domain>/`
 - Spool: `/var/spool/mail/`
-- Aliases: `/etc/postfix/virtual.d/<domain>`
-- Old script: `/opt/magic/bin/install-memos/mail-migration`
+- Aliases (virtual hosts): `/etc/postfix/virtual.d/<domain>`
 
-### Jerry (New)
+We assume postfix virtual hosts on oldmx are saved in separate files in `/etc/postfix/virtual.d/<domainname>` (which is not the standard single `/etc/postfix/virtual` file). Adjust the script accordingly or split your current virtual hosts into multiple files in the expected location.
+
+### New Mailcow mail server
 - Install: `/opt/mailcow-dockerized/`
 - Storage: Docker volume `mailcow-dockerized_vmail-vol-1`
 - Config: MySQL DB (API-driven)
-- Admin: https://jerry.magiiic.com/
+- Admin: https://newmx.example.com/
 - Stack: Postfix, Dovecot, rspamd, SOGo, Nginx
 
-### DNS (izia)
+### Bind nameserver
 - Zones: `/etc/bind/zones/<domain>.zone`
+
+Note: the name server configuration is not covered in this guide. The script assumes that you have ssh access to the primary name server, that it is already configured and functional, and that the primary name server would properly notify the slave nameservers on `rndc notify`.
 
 ---
 
 ## Migration Phases
 
-1. **Mailcow install + oli.re test** ✅ DONE
+Strategy: test the scripts with an existing, expandable domain (`test-domain.tld`), containing a few mailboxes and aliases, but without critical implications in case of failure, before expanding to a larger domain (`primary-domain.tld`) for real-life testing, then the full migration of remaining domains.
+
+1. **Mailcow install + test-domain.tld test** ✅ DONE
 2. **Antispam real-world test** ⏳ CURRENT
 3. **Migration script development**
 4. **Secondary domain test**
-5. **Primary domain (van-helden.net)**
+5. **Primary domain (primary-domain.tld)**
 6. **Progressive rollout** (personal → friends → clients)
-7. **Decommission mungo**
+7. **Decommission oldmx**
 
 ---
 
-## Phase 1: Mailcow + oli.re ✅
+## Phase 1: Mailcow + test-domain.tld ✅
 
 **Done:**
 - Docker + Mailcow installed
-- oli.re domain created
-- test@oli.re mailbox working
+- test-domain.tld domain created
+- test@test-domain.tld mailbox working
 - Basic tests passed
 
 ---
@@ -53,13 +96,15 @@
 
 **Goal:** Validate rspamd > SpamAssassin
 
+We choose an existing, active user on oldmx (user@primary-domain.tld), and set a CC to a test user on new server (test@test-domain.tld). This allows to control the spam flow with real-life data, and make adjustments as needed, without interfering with actual user accounts.
+
 **Setup:**
-1. Forward magic@van-helden.net → test@oli.re
-2. Keep original on mungo (no disruption)
+1. On oldmx: forward user@primary-domain.tld → test@test-domain.tld
+2. Keep original on oldmx (no disruption)
 3. Collect 1-2 weeks data
 
 **Daily:**
-- Check test@oli.re for leaked spam
+- Check test@test-domain.tld for leaked spam
 - Check spam folder for false positives
 - Count caught vs missed
 
@@ -77,14 +122,13 @@
 
 ## Phase 3: Migration Script
 
-**Script:** `/opt/magic/bin/install-memos/mail-migration-mailcow`  
-**Based on:** `/opt/magic/bin/install-memos/mail-migration`
+**Script:** `./migration/mail-migration-mailcow`  
 
 **Input:** domain name
 
 
 **Does:**
-1. Validate domain on mungo
+1. Validate domain on oldmx
 2. Collect users, mail, aliases
 3. Create in Mailcow (API):
    - Domain
@@ -92,13 +136,13 @@
    - Aliases
 4. Rsync mail data to volume
 5. Fix permissions (5000:5000)
-6. Update DNS (jerry as MX 20, mungo stays 10)
-7. Configure mungo relay
+6. Update DNS (newmx as MX 10, oldmx as MX 20)
+7. Configure oldmx as relay
 8. Verify everything works
 
 **Output:** Log, status, rollback info
 
-**Test:** Dry-run, on a domain not already moved on jerry (not oli.re)
+**Test:** Dry-run, on a domain not already moved on newmx (not test-domain.tld)
 
 ---
 
@@ -110,7 +154,7 @@
 - Not critical
 - Has mailboxes
 - Has mail history
-- Not van-helden.net
+- Not primary-domain.tld
 
 **Process:**
 1. Run script
@@ -124,13 +168,13 @@ Validation
 - proper transfer of current mailboxes
 - seamless transition on user-level (no noticeable changes from the user point of view, password kept...)
 - proper relay on old server, proper reception on new server0
-- proper handling of the mail received in the transition phase (mungo must properly relay them, even if DNS update is not fully propagated)
+- proper handling of the mail received in the transition phase (oldmx must properly relay them, even if DNS update is not fully propagated)
 
 ---
 
 ## Phase 5: Primary Domain
 
-**Domain:** van-helden.net  
+**Domain:** primary-domain.tld  
 **Duration:** 1-2 weeks
 
 **Goal:** Live with it before client migrations
@@ -172,18 +216,18 @@ Validation
 
 ---
 
-## Phase 7: Reinstall Mungo with mailcow
+## Phase 7: Reinstall oldmx with mailcow
 
 **After:** Phase 6 + 2-4 weeks stable
 
-Mungo is now the official relay and should not serve any domain or user as main. The transition has been done during the previous phases. Just give a few time to make sure both main and relay servers function as expected, then reinstall from scratch as a new mailcow relay, keeping only the list of relayed domains.
+oldmx is now the official relay and should not serve any domain or user as main. The transition has been done during the previous phases. Just give a few time to make sure both main and relay servers function as expected, then reinstall from scratch as a new mailcow relay, keeping only the list of relayed domains.
 
 ---
 
 ## Future Tasks (Not Immediate)
 
 ### Autoconfig/Autodiscover
-- Configure Mailcow to provide mail.domain instead of jerry.magiiic.com
+- Configure Mailcow to provide mail.domain instead of newmx.example.com
 - Per-domain mail server hostnames
 
 ### Invoice Ninja Integration
@@ -239,7 +283,7 @@ dig +short @8.8.8.8 <domain> MX
 
 **Phase 2:** Remove forward, no impact
 
-**Phase 4:** Change MX back (mungo=10), minimal impact
+**Phase 4:** Change MX back (oldmx=10), minimal impact
 
 **Phase 5:** Change MX back, 30-60 min transition
 
@@ -247,8 +291,8 @@ dig +short @8.8.8.8 <domain> MX
 
 **Phase 6 (critical):**
 1. STOP migrations
-2. ALL MX back to mungo
-3. mail.magiiic.com A to mungo
+2. ALL MX back to oldmx
+3. mail.example.com A to oldmx
 4. Wait 1-2hrs
 5. Investigate
 
@@ -268,7 +312,7 @@ docker-compose logs <service>
 docker-compose restart <service>
 
 # Migrate
-/opt/magic/bin/install-memos/mail-migration-mailcow <domain>
+,/migration/mail-migration-mailcow <domain>
 
 # DNS check
 dig +short <domain> MX
@@ -278,16 +322,11 @@ docker exec mailcowdockerized-dovecot-mailcow-1 chown -R 5000:5000 /var/vmail/<d
 ```
 
 **URLs:**
-- Admin: https://jerry.magiiic.com/
-- Webmail: https://jerry.magiiic.com/SOGo/
+- Admin: https://newmx.example.com/
+- Webmail: https://newmx.example.com/SOGo/
 
 **Key Locations:**
+- This repo: `~/mail-migration-postfix-to-mailcow/`
 - Mailcow: `/opt/mailcow-dockerized/`
-- New script: `/opt/magic/bin/install-memos/mail-migration-mailcow`
-- Old script: `/opt/magic/bin/install-memos/mail-migration`
 - DNS zones: `root@ns1:/etc/bind/zones/`
-- Mungo virtuals: `/etc/postfix/virtual.d/`
-
----
-
-*Document will move to /opt/magic/bin/install-memos/ when migration complete*
+- oldmx virtuals: `/etc/postfix/virtual.d/`
