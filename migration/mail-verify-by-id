@@ -240,7 +240,7 @@ if [ $# -eq 0 ]; then
     [ -z "$email" ] && continue
 
     # Skip small/test mailboxes
-    local size=$(sudo du -s "$VMAIL_VOL/${email##*@}/${email%%@*}/Maildir" 2>/dev/null | awk '{print $1}')
+    size=$(sudo du -s "$VMAIL_VOL/${email##*@}/${email%%@*}/Maildir" 2>/dev/null | awk '{print $1}')
     if [ -n "$size" ] && [ "$size" -lt 100 ]; then
       log "Skipping $email (too small: ${size}K)"
       SKIPPED=$((SKIPPED + 1))
