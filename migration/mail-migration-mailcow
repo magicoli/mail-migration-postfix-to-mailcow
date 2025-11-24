@@ -7,6 +7,10 @@
 # Attention: use run_cmd, run_ssh, run_sudo and run_api whenever possible
 # as they handle DRY_RUN status, do avoid multiplacing dry-run tests.
 
+## Using set -euo pipefail IS CRITICAL, do not remove it. The script HAS TO
+# fail and exit immediately if any command fails.
+set -euo pipefail
+
 DEBUG=yes
 DRY_RUN=no
 PGM=$(basename $0)
